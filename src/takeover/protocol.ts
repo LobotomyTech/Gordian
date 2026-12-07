@@ -82,7 +82,7 @@ function findMatches(haystack: string, patterns: readonly RegExp[]): string[] {
 
 /**
  * Determines whether page state represents a hard human-only gate (CAPTCHA / 2FA / QR SSO)
- * vs routine dialogs (permission prompts, cookie banners) handled autonomously by Agentium.
+ * vs routine dialogs (permission prompts, cookie banners) handled autonomously by Gordian.
  */
 export function assessHumanChallenge(signals: PageObservationSignals): ChallengeAssessment {
   const combined = [

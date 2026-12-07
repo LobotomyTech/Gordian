@@ -29,7 +29,7 @@ function encryptSyntheticCookie(
 
 describe("macOS Chromium cookie decryption & CDP injection", () => {
   it("decrypts both legacy v10 and Chrome 130+ host-hashed v10 SQLite cookies", async () => {
-    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "agentium-cookie-unit-"));
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "gordian-cookie-unit-"));
     try {
       const secret = "unit-test-safe-storage-secret";
       const key = deriveMacOsChromiumKey(secret);

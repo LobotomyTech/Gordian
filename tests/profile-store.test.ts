@@ -14,7 +14,7 @@ import {
 
 describe("local browser profile discovery & importer", () => {
   it("discovers Citro Labs/ego lite profiles with extensions and emits actionable EPERM/EACCES warnings", async () => {
-    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "agentium-discover-test-"));
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "gordian-discover-test-"));
     const lockedRoot = path.join(tmpRoot, "LockedChrome");
     try {
       const egoRoot = path.join(tmpRoot, "Citro Labs", "ego lite");
@@ -61,7 +61,7 @@ describe("local browser profile discovery & importer", () => {
   });
 
   it("imports Cookies, Preferences, Extensions, and decrypted cookie templates while skipping locks", async () => {
-    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "agentium-profile-test-"));
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "gordian-profile-test-"));
     try {
       const fakeSource = path.join(tmpRoot, "EgoSource", "Profile 8");
       const extDir = path.join(fakeSource, "Extensions", "testext123", "2.0.0_0");

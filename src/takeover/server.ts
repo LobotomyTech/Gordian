@@ -598,7 +598,7 @@ function renderIndexHtml(tickets: readonly TakeoverTicket[]): string {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Agentium Takeover Queue</title>
+<title>Gordian Takeover Queue</title>
 <style>
   :root { color-scheme: dark; --bg: #0c0e12; --surface: #13161c; --border: #232834; --text: #e6eaf2; --muted: #8b95a7; --amber: #f59e0b; --green: #10b981; --red: #ef4444; }
   * { box-sizing: border-box; }
@@ -621,7 +621,7 @@ function renderIndexHtml(tickets: readonly TakeoverTicket[]): string {
 </head>
 <body>
   <header>
-    <div class="brand">AGENTIUM // TAKEOVER QUEUE</div>
+    <div class="brand">GORDIAN // TAKEOVER QUEUE</div>
     <div class="mono muted">${tickets.length} ticket(s)</div>
   </header>
   <main>
@@ -643,7 +643,7 @@ function renderTakeoverConsoleHtml(ticket: TakeoverTicket): string {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Agentium Takeover · ${escapeHtml(ticket.ticketId)}</title>
+<title>Gordian Takeover · ${escapeHtml(ticket.ticketId)}</title>
 <style>
   :root {
     color-scheme: dark;
@@ -690,7 +690,7 @@ function renderTakeoverConsoleHtml(ticket: TakeoverTicket): string {
   <div class="shell">
     <header class="topbar">
       <div class="left">
-        <span class="brand">AGENTIUM // TAKEOVER</span>
+        <span class="brand">GORDIAN // TAKEOVER</span>
         <span class="pill pill-gate" id="gateBadge">${escapeHtml(ticket.gateType.toUpperCase())}</span>
         <span class="pill" id="statusBadge">${escapeHtml(ticket.status)}</span>
         <span class="pill" id="wsBadge">connecting</span>

@@ -10,7 +10,7 @@ import {
   type SeedCookie,
   type TaskContextLease
 } from "../context/isolation.js";
-import { AgentiumDaemon, type AgentiumDaemonOptions } from "../daemon/daemon.js";
+import { GordianDaemon, type GordianDaemonOptions } from "../daemon/daemon.js";
 import {
   ExtensionManager,
   buildExtensionPageUrl,
@@ -29,7 +29,7 @@ import {
   type TakeoverTicket
 } from "../takeover/protocol.js";
 import { TakeoverServer } from "../takeover/server.js";
-import { AgentiumPage } from "./page.js";
+import { GordianPage } from "./page.js";
 
 export interface CreateTaskOptions {
   taskId?: string;
@@ -41,8 +41,8 @@ export interface CreateTaskOptions {
   stealth?: StealthProfile | false;
 }
 
-export interface AgentiumRuntimeOptions {
-  daemon?: AgentiumDaemon | AgentiumDaemonOptions;
+export interface GordianRuntimeOptions {
+  daemon?: GordianDaemon | GordianDaemonOptions;
   registry?: ProfileTemplateRegistry;
   defaultPermissions?: PermissionMatrixConfig;
   remoteTakeoverBaseUrl?: string;
@@ -67,7 +67,7 @@ export class TaskSession {
   private readonly takeover: TakeoverCoordinator;
   private readonly remoteBaseUrl: string;
   private readonly stealth: StealthProfile | false | undefined;
-  private readonly pageMap = new Map<string, AgentiumPage>();
+  private readonly pageMap = new Map<string, GordianPage>();
   private pageSeq = 0;
 
   constructor(params: {
@@ -96,7 +96,7 @@ export class TaskSession {
     return this.lease.browserContextId;
   }
 
-  async newPage(initialUrl?: string): Promise<AgentiumPage> {
+  async newPage(initialUrl?: string): Promise<GordianPage> {
     const created = await this.cdp.send<{ targetId: string }>("Target.createTarget", {
       url: "about:blank",
       browserContextId: this.lease.browserContextId,
@@ -110,7 +110,7 @@ export class TaskSession {
 
     this.pageSeq += 1;
     const label = `p${this.pageSeq}`;
-    const pageOpts: ConstructorParameters<typeof AgentiumPage>[0] = {
+    const pageOpts: ConstructorParameters<typeof GordianPage>[0] = {
       cdp: this.cdp,
       sessionId: attached.sessionId,
       targetId: created.targetId,
@@ -125,7 +125,7 @@ export class TaskSession {
       pageOpts.stealth = this.stealth;
     }
 
-    const page = new AgentiumPage(pageOpts);
+    const page = new GordianPage(pageOpts);
     await page.init();
     this.pageMap.set(label, page);
 
@@ -136,11 +136,11 @@ export class TaskSession {
     return page;
   }
 
-  page(label: string): AgentiumPage | undefined {
+  page(label: string): GordianPage | undefined {
     return this.pageMap.get(label);
   }
 
-  pages(): AgentiumPage[] {
+  pages(): GordianPage[] {
     return [...this.pageMap.values()];
   }
 
@@ -151,7 +151,7 @@ export class TaskSession {
   async openExtensionPage(
     extensionId: string,
     pagePath = "popup.html"
-  ): Promise<AgentiumPage> {
+  ): Promise<GordianPage> {
     const url = buildExtensionPageUrl(extensionId, pagePath);
     const created = await this.cdp.send<{ targetId: string }>("Target.createTarget", {
       url,
@@ -164,7 +164,7 @@ export class TaskSession {
 
     this.pageSeq += 1;
     const label = `ext_${this.pageSeq}`;
-    const page = new AgentiumPage({
+    const page = new GordianPage({
       cdp: this.cdp,
       sessionId: attached.sessionId,
       targetId: created.targetId,
@@ -182,14 +182,14 @@ export class TaskSession {
   /**
    * Inject cookies directly into an active page session via CDP `Network.setCookies`.
    */
-  async injectCookies(page: AgentiumPage, cookies: readonly SeedCookie[]): Promise<number> {
+  async injectCookies(page: GordianPage, cookies: readonly SeedCookie[]): Promise<number> {
     return injectCookiesViaCdp(this.cdp, cookies, { sessionId: page.sessionId });
   }
 
   /**
    * Inspect current page for genuine CAPTCHA / 2FA gates; routine permission prompts never suspend.
    */
-  async inspectChallenge(page: AgentiumPage): Promise<ChallengeAssessment> {
+  async inspectChallenge(page: GordianPage): Promise<ChallengeAssessment> {
     const [url, title, snapshot, indicators] = await Promise.all([
       page.url(),
       page.title(),
@@ -223,7 +223,7 @@ export class TaskSession {
   /**
    * Suspend task only when a genuine human gate exists (or explicit manual handOff is requested).
    */
-  async handOff(page: AgentiumPage, assessment?: ChallengeAssessment): Promise<TakeoverTicket> {
+  async handOff(page: GordianPage, assessment?: ChallengeAssessment): Promise<TakeoverTicket> {
     const resolvedAssessment = assessment ?? (await this.inspectChallenge(page));
     const effectiveAssessment: ChallengeAssessment = resolvedAssessment.requiresTakeover
       ? resolvedAssessment
@@ -247,7 +247,7 @@ export class TaskSession {
   async waitForPopup(
     trigger: () => Promise<void>,
     timeoutMs = 15_000
-  ): Promise<AgentiumPage> {
+  ): Promise<GordianPage> {
     const knownTargets = new Set(this.pages().map((p) => p.targetId));
     const popupPromise = this.cdp.waitForEvent<{
       targetInfo: {
@@ -280,7 +280,7 @@ export class TaskSession {
 
     this.pageSeq += 1;
     const label = `p${this.pageSeq}`;
-    const pageOpts: ConstructorParameters<typeof AgentiumPage>[0] = {
+    const pageOpts: ConstructorParameters<typeof GordianPage>[0] = {
       cdp: this.cdp,
       sessionId: attached.sessionId,
       targetId,
@@ -295,7 +295,7 @@ export class TaskSession {
       pageOpts.stealth = this.stealth;
     }
 
-    const page = new AgentiumPage(pageOpts);
+    const page = new GordianPage(pageOpts);
     await page.init();
     this.pageMap.set(label, page);
     return page;
@@ -322,11 +322,11 @@ export class TaskSession {
 }
 
 /**
- * Top-level Agentium SDK entry point combining Daemon, Context Isolation,
+ * Top-level Gordian SDK entry point combining Daemon, Context Isolation,
  * Permission Matrix, Accessibility Snapshots, and Targeted Takeover.
  */
-export class AgentiumRuntime {
-  readonly daemon: AgentiumDaemon;
+export class GordianRuntime {
+  readonly daemon: GordianDaemon;
   readonly registry: ProfileTemplateRegistry;
   readonly takeover: TakeoverCoordinator;
   readonly extensions: ExtensionManager;
@@ -344,11 +344,11 @@ export class AgentiumRuntime {
   private extensionsInitialized = false;
   private readonly tasks = new Map<string, TaskSession>();
 
-  constructor(options: AgentiumRuntimeOptions = {}) {
+  constructor(options: GordianRuntimeOptions = {}) {
     this.daemon =
-      options.daemon instanceof AgentiumDaemon
+      options.daemon instanceof GordianDaemon
         ? options.daemon
-        : new AgentiumDaemon(options.daemon);
+        : new GordianDaemon(options.daemon);
     this.registry = options.registry ?? new ProfileTemplateRegistry();
     this.takeover = new TakeoverCoordinator();
     this.extensions = new ExtensionManager();
@@ -369,7 +369,7 @@ export class AgentiumRuntime {
     if (!this.isolation) {
       this.isolation = new ContextIsolationManager(cdp, this.registry);
     }
-    if (!this.registry.get("profile") && existsSync(path.join(state.userDataDir, "agentium-cookies.json"))) {
+    if (!this.registry.get("profile") && existsSync(path.join(state.userDataDir, "gordian-cookies.json"))) {
       await this.registerImportedProfileTemplate(state.userDataDir, "profile");
     }
     if (this.enableTakeoverServer && !this.takeoverServer) {
@@ -428,7 +428,7 @@ export class AgentiumRuntime {
     profileDir: string,
     templateId: string
   ): Promise<number> {
-    const cookieFile = path.join(profileDir, "agentium-cookies.json");
+    const cookieFile = path.join(profileDir, "gordian-cookies.json");
     if (!existsSync(cookieFile)) {
       return 0;
     }

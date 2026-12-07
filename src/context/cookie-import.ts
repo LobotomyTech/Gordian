@@ -143,7 +143,7 @@ export async function readMacOsKeychainSecret(
       const code = (err as { code?: string | number; killed?: boolean })?.code;
       const killed = (err as { killed?: boolean })?.killed;
       if (killed || code === "ETIMEDOUT") {
-        timeoutReason = `Timed out waiting for macOS Keychain authorization on "${candidate.service}". Click "Always Allow" in the Keychain dialog or pass AGENTIUM_SAFE_STORAGE_PASSWORD.`;
+        timeoutReason = `Timed out waiting for macOS Keychain authorization on "${candidate.service}". Click "Always Allow" in the Keychain dialog or pass GORDIAN_SAFE_STORAGE_PASSWORD.`;
         lastReason = timeoutReason;
       } else {
         lastReason = `Unable to read macOS Keychain item "${candidate.service}" (grant Keychain access or check item existence).`;
@@ -172,7 +172,7 @@ export async function readDecryptedCookiesFromProfile(options: {
   }
 
   const platform = options.platform ?? process.platform;
-  let secret = options.safeStoragePassword ?? process.env.AGENTIUM_SAFE_STORAGE_PASSWORD;
+  let secret = options.safeStoragePassword ?? process.env.GORDIAN_SAFE_STORAGE_PASSWORD;
   if (secret === undefined) {
     if (platform !== "darwin") {
       throw new Error(
@@ -184,7 +184,7 @@ export async function readDecryptedCookiesFromProfile(options: {
   }
 
   const derivedKey = deriveMacOsChromiumKey(secret);
-  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "agentium-cookies-"));
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "gordian-cookies-"));
 
   try {
     const tmpDb = path.join(tmpDir, "Cookies");

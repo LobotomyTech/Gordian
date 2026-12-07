@@ -8,10 +8,10 @@ import { promisify } from "node:util";
 import type { WebSocketCdpClient } from "./cdp/client.js";
 import { injectCookiesViaCdp } from "./context/cookie-import.js";
 import type { SeedCookie } from "./context/isolation.js";
-import { extractMacOsAppBundle, type AgentiumDaemon } from "./daemon/daemon.js";
+import { extractMacOsAppBundle, type GordianDaemon } from "./daemon/daemon.js";
 import { PermissionPolicyEngine } from "./permissions/policy.js";
-import { AgentiumPage, type PersistedRefEntry } from "./runtime/page.js";
-import { AgentiumRuntime, type CreateTaskOptions, type TaskSession } from "./runtime/agentium.js";
+import { GordianPage, type PersistedRefEntry } from "./runtime/page.js";
+import { GordianRuntime, type CreateTaskOptions, type TaskSession } from "./runtime/gordian.js";
 import { TakeoverCoordinator, assessHumanChallenge } from "./takeover/protocol.js";
 import { TakeoverServer } from "./takeover/server.js";
 
@@ -186,7 +186,7 @@ export async function clearCliStore(stateDir: string): Promise<void> {
 }
 
 export async function seedProfileCookiesIntoContext(
-  daemon: AgentiumDaemon,
+  daemon: GordianDaemon,
   cdp: WebSocketCdpClient,
   browserContextId: string
 ): Promise<number> {
@@ -194,7 +194,7 @@ export async function seedProfileCookiesIntoContext(
   if (!userDataDir) {
     return 0;
   }
-  const cookieFile = path.join(userDataDir, "agentium-cookies.json");
+  const cookieFile = path.join(userDataDir, "gordian-cookies.json");
   if (!existsSync(cookieFile)) {
     return 0;
   }
@@ -203,12 +203,12 @@ export async function seedProfileCookiesIntoContext(
 }
 
 export async function attachCliPage(options: {
-  daemon: AgentiumDaemon;
+  daemon: GordianDaemon;
   cdp: WebSocketCdpClient;
   taskName?: string;
   createIfMissing?: boolean;
   isolated?: boolean;
-}): Promise<{ page: AgentiumPage; taskName: string; store: CliStoreState }> {
+}): Promise<{ page: GordianPage; taskName: string; store: CliStoreState }> {
   const store = await loadCliStore(options.daemon.stateDir);
   const taskName = options.taskName ?? store.activeTask ?? "default";
   let bucket = store.tasks[taskName];
@@ -219,7 +219,7 @@ export async function attachCliPage(options: {
         targetId: bucket.activeTargetId,
         flatten: true
       });
-      const page = new AgentiumPage({
+      const page = new GordianPage({
         cdp: options.cdp,
         sessionId: attached.sessionId,
         targetId: bucket.activeTargetId,
@@ -242,7 +242,7 @@ export async function attachCliPage(options: {
   }
 
   if (!options.createIfMissing) {
-    throw new Error(`No active CLI page for task "${taskName}". Run \`agentium open <url>\` first.`);
+    throw new Error(`No active CLI page for task "${taskName}". Run \`gordian open <url>\` first.`);
   }
 
   let browserContextId = bucket?.browserContextId;
@@ -274,7 +274,7 @@ export async function attachCliPage(options: {
   store.activeTask = taskName;
   await saveCliStore(options.daemon.stateDir, store);
 
-  const page = new AgentiumPage({
+  const page = new GordianPage({
     cdp: options.cdp,
     sessionId: attached.sessionId,
     targetId: target.targetId,
@@ -299,7 +299,7 @@ async function isContextValid(cdp: WebSocketCdpClient, browserContextId: string)
 }
 
 export async function runCliHandoff(options: {
-  daemon: AgentiumDaemon;
+  daemon: GordianDaemon;
   cdp: WebSocketCdpClient;
   taskName?: string;
   headful: boolean;
@@ -341,7 +341,7 @@ export async function runCliHandoff(options: {
           mode: "headful",
           task: activeTaskName,
           url: await page.url(),
-          message: "Switched daemon to headful Chrome window. Complete 2FA/CAPTCHA in Chrome, then run `agentium daemon headless` when done."
+          message: "Switched daemon to headful Chrome window. Complete 2FA/CAPTCHA in Chrome, then run `gordian daemon headless` when done."
         },
         null,
         2
@@ -410,11 +410,11 @@ export async function runCliHandoff(options: {
 }
 
 export async function runCliNodeScript(options: {
-  daemon: AgentiumDaemon;
+  daemon: GordianDaemon;
   code?: string;
   scriptPath?: string;
 }): Promise<number> {
-  const runtime = new AgentiumRuntime({
+  const runtime = new GordianRuntime({
     daemon: options.daemon,
     enableTakeoverServer: false
   });
@@ -459,7 +459,7 @@ export async function runCliNodeScript(options: {
     if (!targetFile) {
       tempFile = path.join(
         os.tmpdir(),
-        `agentium-run-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.mjs`
+        `gordian-run-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.mjs`
       );
       await writeFile(tempFile, options.code ?? "", "utf8");
       targetFile = tempFile;

@@ -10,7 +10,7 @@ import {
 import { applyCdpStealth, DEFAULT_STEALTH_PROFILE, type StealthProfile } from "../stealth/cdp-stealth.js";
 import { PermissionPolicyEngine } from "../permissions/policy.js";
 
-export interface AgentiumPageOptions {
+export interface GordianPageOptions {
   cdp: WebSocketCdpClient;
   sessionId: string;
   targetId: string;
@@ -104,7 +104,7 @@ interface ResolvedElement {
  * High-level EGO-parity Page controller built strictly on standard CDP over WebSocket.
  * Never calls `Runtime.enable` on the main world so anti-bot Runtime probes stay blind.
  */
-export class AgentiumPage {
+export class GordianPage {
   readonly cdp: WebSocketCdpClient;
   readonly sessionId: string;
   readonly targetId: string;
@@ -136,7 +136,7 @@ export class AgentiumPage {
     paste: (text: string) => Promise<void>;
   };
 
-  constructor(options: AgentiumPageOptions) {
+  constructor(options: GordianPageOptions) {
     this.cdp = options.cdp;
     this.sessionId = options.sessionId;
     this.targetId = options.targetId;

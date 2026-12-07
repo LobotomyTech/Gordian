@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
-  AGENTIUM_BASELINE_FLAGS,
+  GORDIAN_BASELINE_FLAGS,
   CHROME_FOR_TESTING_ENDPOINTS,
   DEFAULT_CHROME_CHANNEL,
   MINIMUM_CHROME_MILESTONE,
@@ -14,14 +14,14 @@ import {
 
 describe("daemon baseline & permission policy", () => {
   it("targets upstream Chrome / Chrome for Testing with --deny-permission-prompts and CDP args", () => {
-    assert.ok(AGENTIUM_BASELINE_FLAGS.includes("--deny-permission-prompts"));
+    assert.ok(GORDIAN_BASELINE_FLAGS.includes("--deny-permission-prompts"));
     assert.equal(DEFAULT_CHROME_CHANNEL, "chrome-for-testing");
     assert.ok(MINIMUM_CHROME_MILESTONE >= 130);
     assert.match(CHROME_FOR_TESTING_ENDPOINTS.lastKnownGoodVersions, /chrome-for-testing/);
 
     const plan = resolveChromeLaunchPlan(
       {
-        userDataDir: "/tmp/agentium-daemon",
+        userDataDir: "/tmp/gordian-daemon",
         remoteDebuggingPort: 9222,
         headless: true
       },
@@ -32,7 +32,7 @@ describe("daemon baseline & permission policy", () => {
     assert.ok(plan.executableCandidates[0]?.includes("Google Chrome for Testing"));
     assert.ok(plan.args.includes("--deny-permission-prompts"));
     assert.ok(plan.args.includes("--remote-debugging-port=9222"));
-    assert.ok(plan.args.includes("--user-data-dir=/tmp/agentium-daemon"));
+    assert.ok(plan.args.includes("--user-data-dir=/tmp/gordian-daemon"));
     assert.ok(plan.args.includes("--headless=new"));
     assert.ok(plan.args.includes("--disable-blink-features=AutomationControlled"));
     assert.equal(

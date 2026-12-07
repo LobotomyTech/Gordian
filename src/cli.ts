@@ -23,38 +23,38 @@ import {
   listManagedProfiles,
   type LocalBrowserSource
 } from "./context/profile-store.js";
-import { AgentiumDaemon, getDefaultStateDir } from "./daemon/daemon.js";
+import { GordianDaemon, getDefaultStateDir } from "./daemon/daemon.js";
 import { ExtensionManager, buildExtensionPageUrl } from "./extensions/manager.js";
-import { AgentiumPage } from "./runtime/page.js";
+import { GordianPage } from "./runtime/page.js";
 
 function printUsage(): void {
-  console.log(`Agentium CLI v0.3 - Agent-native Chromium runtime
+  console.log(`Gordian CLI v0.3 - Agent-native Chromium runtime
 
 Usage:
-  agentium daemon start [--headless] [--headful] [--profile <id>] [--extension <dir>]... [--load-profile-extensions] [--state-dir <dir>]
-  agentium daemon restart [--headless] [--headful] [--profile <id>] [--extension <dir>]... [--load-profile-extensions] [--state-dir <dir>]
-  agentium daemon headful|headless [--state-dir <dir>]
-  agentium daemon status|stop [--state-dir <dir>]
-  agentium profile discover|list [--state-dir <dir>]
-  agentium profile import --from <chrome|ego|custom> --name <id> [--source-dir <dir>] [--decrypt-cookies] [--safe-storage-password-env <VAR>] [--state-dir <dir>]
-  agentium ext load <dir> | uninstall <id> | open <extensionId> [pagePath]
-  agentium open <url> [--task <name>] [--isolated]
-  agentium snapshot [--interactive] [--scope <viewport|full_page|subtree>] [--root <@eN>]
-  agentium click|hover <refOrSelector>
-  agentium fill <refOrSelector> <text>
-  agentium select <refOrSelector> <valueOrLabel>
-  agentium upload <refOrSelector> <filePath>...
-  agentium press <key> [refOrSelector]
-  agentium scroll <dx> <dy> [refOrSelector]
-  agentium wait <msOrSelector>
-  agentium back | reload | url | title | text [refOrSelector]
-  agentium screenshot <outPath> [--full-page]
-  agentium eval <expression>
-  agentium dialog <accept|dismiss> [promptText]
-  agentium tab list | new [url] | switch <indexOrTargetId> | close [indexOrTargetId]
-  agentium task list | close <name>
-  agentium handoff [--wait] [--headful] [--port <port>] [--ttl <sec>]
-  agentium run [-e <code> | <script.mjs> | -]
+  gordian daemon start [--headless] [--headful] [--profile <id>] [--extension <dir>]... [--load-profile-extensions] [--state-dir <dir>]
+  gordian daemon restart [--headless] [--headful] [--profile <id>] [--extension <dir>]... [--load-profile-extensions] [--state-dir <dir>]
+  gordian daemon headful|headless [--state-dir <dir>]
+  gordian daemon status|stop [--state-dir <dir>]
+  gordian profile discover|list [--state-dir <dir>]
+  gordian profile import --from <chrome|ego|custom> --name <id> [--source-dir <dir>] [--decrypt-cookies] [--safe-storage-password-env <VAR>] [--state-dir <dir>]
+  gordian ext load <dir> | uninstall <id> | open <extensionId> [pagePath]
+  gordian open <url> [--task <name>] [--isolated]
+  gordian snapshot [--interactive] [--scope <viewport|full_page|subtree>] [--root <@eN>]
+  gordian click|hover <refOrSelector>
+  gordian fill <refOrSelector> <text>
+  gordian select <refOrSelector> <valueOrLabel>
+  gordian upload <refOrSelector> <filePath>...
+  gordian press <key> [refOrSelector]
+  gordian scroll <dx> <dy> [refOrSelector]
+  gordian wait <msOrSelector>
+  gordian back | reload | url | title | text [refOrSelector]
+  gordian screenshot <outPath> [--full-page]
+  gordian eval <expression>
+  gordian dialog <accept|dismiss> [promptText]
+  gordian tab list | new [url] | switch <indexOrTargetId> | close [indexOrTargetId]
+  gordian task list | close <name>
+  gordian handoff [--wait] [--headful] [--port <port>] [--ttl <sec>]
+  gordian run [-e <code> | <script.mjs> | -]
 `);
 }
 
@@ -67,12 +67,12 @@ async function readStdinText(): Promise<string> {
 }
 
 async function switchDaemonHeadless(
-  daemon: AgentiumDaemon,
+  daemon: GordianDaemon,
   headless: boolean
 ): Promise<number> {
   const existing = await daemon.tryAttachExisting();
   if (!existing) {
-    throw new Error("No running Agentium daemon found. Run `agentium daemon start` first.");
+    throw new Error("No running Gordian daemon found. Run `gordian daemon start` first.");
   }
 
   const store = await loadCliStore(daemon.stateDir);
@@ -88,7 +88,7 @@ async function switchDaemonHeadless(
         targetId: activeTab.targetId,
         flatten: true
       });
-      const page = new AgentiumPage({
+      const page = new GordianPage({
         cdp: client,
         sessionId: attached.sessionId,
         targetId: activeTab.targetId,
@@ -102,7 +102,7 @@ async function switchDaemonHeadless(
   }
   await client.close().catch(() => undefined);
 
-  const nextDaemon = new AgentiumDaemon({
+  const nextDaemon = new GordianDaemon({
     stateDir: daemon.stateDir,
     userDataDir: existing.userDataDir,
     headless,
@@ -154,8 +154,8 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     const explicitHeadful = hasCliFlag(parsed, "--headful");
     const requestedHeadless = explicitHeadless ? true : false;
 
-    const buildDaemonForStart = async (): Promise<AgentiumDaemon> => {
-      const probe = new AgentiumDaemon({ stateDir, detached: true });
+    const buildDaemonForStart = async (): Promise<GordianDaemon> => {
+      const probe = new GordianDaemon({ stateDir, detached: true });
       const existing = await probe.tryAttachExisting();
       const userDataDir = profileFlag
         ? path.join(stateDir, "profiles", profileFlag)
@@ -171,7 +171,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         explicitHeadless || explicitHeadful
           ? requestedHeadless
           : (sub === "restart" && existing ? existing.headless : false);
-      return new AgentiumDaemon({
+      return new GordianDaemon({
         stateDir,
         userDataDir,
         headless: effectiveHeadless,
@@ -179,7 +179,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       });
     };
 
-    const daemon = new AgentiumDaemon({
+    const daemon = new GordianDaemon({
       stateDir,
       userDataDir: path.join(stateDir, "profiles", profileFlag ?? "default"),
       headless: requestedHeadless,
@@ -203,7 +203,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         : { loaded: [], failed: [] };
 
       let injectedCookieCount = 0;
-      const cookieTemplatePath = path.join(state.userDataDir, "agentium-cookies.json");
+      const cookieTemplatePath = path.join(state.userDataDir, "gordian-cookies.json");
       if (existsSync(cookieTemplatePath)) {
         const cookies = JSON.parse(await readFile(cookieTemplatePath, "utf8")) as SeedCookie[];
         injectedCookieCount = await injectCookiesViaCdp(cdp, cookies);
@@ -305,7 +305,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
   }
 
   if (cmd === "run") {
-    const daemon = new AgentiumDaemon({ stateDir, detached: true });
+    const daemon = new GordianDaemon({ stateDir, detached: true });
     const evalCode = getCliFlag(parsed, "-e") ?? getCliFlag(parsed, "--eval");
     if (evalCode !== undefined) {
       return runCliNodeScript({ daemon, code: evalCode });
@@ -317,10 +317,10 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       const stdinCode = await readStdinText();
       return runCliNodeScript({ daemon, code: stdinCode });
     }
-    throw new Error("Usage: agentium run [-e <code> | <script.mjs> | -]");
+    throw new Error("Usage: gordian run [-e <code> | <script.mjs> | -]");
   }
 
-  const daemon = new AgentiumDaemon({ stateDir, detached: true });
+  const daemon = new GordianDaemon({ stateDir, detached: true });
   await daemon.start();
   const cdp = await daemon.getClient();
   const taskName = getCliFlag(parsed, "--task");
@@ -330,14 +330,14 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       const extMgr = new ExtensionManager();
       if (sub === "load") {
         const dir = rest[0];
-        if (!dir) throw new Error("Usage: agentium ext load <dir>");
+        if (!dir) throw new Error("Usage: gordian ext load <dir>");
         const loaded = await extMgr.loadUnpacked(cdp, dir);
         console.log(JSON.stringify(loaded, null, 2));
         return 0;
       }
       if (sub === "uninstall") {
         const id = rest[0];
-        if (!id) throw new Error("Usage: agentium ext uninstall <id>");
+        if (!id) throw new Error("Usage: gordian ext uninstall <id>");
         await extMgr.uninstall(cdp, id);
         console.log(JSON.stringify({ uninstalled: id }, null, 2));
         return 0;
@@ -345,7 +345,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       if (sub === "open") {
         const id = rest[0];
         const pagePath = rest[1] ?? "popup.html";
-        if (!id) throw new Error("Usage: agentium ext open <extensionId> [pagePath]");
+        if (!id) throw new Error("Usage: gordian ext open <extensionId> [pagePath]");
         const url = buildExtensionPageUrl(id, pagePath);
         const created = await cdp.send<{ targetId: string }>("Target.createTarget", {
           url,
@@ -363,7 +363,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         store.activeTask = "default";
         await saveCliStore(stateDir, store);
 
-        const page = new AgentiumPage({
+        const page = new GordianPage({
           cdp,
           sessionId: attached.sessionId,
           targetId: created.targetId,
@@ -452,7 +452,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
             targetId: created.targetId,
             flatten: true
           });
-          const page = new AgentiumPage({
+          const page = new GordianPage({
             cdp,
             sessionId: attached.sessionId,
             targetId: created.targetId,
@@ -473,7 +473,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       }
       if (sub === "switch") {
         const selector = rest[0];
-        if (!selector || !bucket) throw new Error("Usage: agentium tab switch <indexOrTargetId>");
+        if (!selector || !bucket) throw new Error("Usage: gordian tab switch <indexOrTargetId>");
         const idx = /^\d+$/.test(selector) ? Number.parseInt(selector, 10) : -1;
         const found = idx >= 0 ? bucket.tabs[idx] : bucket.tabs.find((t) => t.targetId === selector);
         if (!found) throw new Error(`Tab not found: ${selector}`);
@@ -505,7 +505,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     }
 
     if (cmd === "open") {
-      if (!sub) throw new Error("Usage: agentium open <url>");
+      if (!sub) throw new Error("Usage: gordian open <url>");
       const { page, store, taskName: resolvedTask } = await attachCliPage({
         daemon,
         cdp,
@@ -554,7 +554,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     }
 
     if (cmd === "click" || cmd === "hover") {
-      if (!sub) throw new Error(`Usage: agentium ${cmd} <refOrSelector>`);
+      if (!sub) throw new Error(`Usage: gordian ${cmd} <refOrSelector>`);
       if (isRefLike(sub) && !page.getLastSnapshot()) await page.snapshot();
       if (cmd === "click") await page.click(sub);
       else await page.hover(sub);
@@ -564,7 +564,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
 
     if (cmd === "fill") {
       const value = rest[0];
-      if (!sub || value === undefined) throw new Error("Usage: agentium fill <refOrSelector> <text>");
+      if (!sub || value === undefined) throw new Error("Usage: gordian fill <refOrSelector> <text>");
       if (isRefLike(sub) && !page.getLastSnapshot()) await page.snapshot();
       await page.fill(sub, value);
       console.log(`filled ${sub}`);
@@ -573,7 +573,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
 
     if (cmd === "select") {
       const val = rest[0];
-      if (!sub || val === undefined) throw new Error("Usage: agentium select <refOrSelector> <valueOrLabel>");
+      if (!sub || val === undefined) throw new Error("Usage: gordian select <refOrSelector> <valueOrLabel>");
       if (isRefLike(sub) && !page.getLastSnapshot()) await page.snapshot();
       const selected = await page.selectOption(sub, val);
       console.log(JSON.stringify({ selected }, null, 2));
@@ -581,7 +581,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     }
 
     if (cmd === "upload") {
-      if (!sub || rest.length === 0) throw new Error("Usage: agentium upload <refOrSelector> <filePath>...");
+      if (!sub || rest.length === 0) throw new Error("Usage: gordian upload <refOrSelector> <filePath>...");
       if (isRefLike(sub) && !page.getLastSnapshot()) await page.snapshot();
       const resolvedFiles = rest.map((f) => path.resolve(f));
       await page.setInputFiles(sub, resolvedFiles);
@@ -590,7 +590,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     }
 
     if (cmd === "press") {
-      if (!sub) throw new Error("Usage: agentium press <key> [refOrSelector]");
+      if (!sub) throw new Error("Usage: gordian press <key> [refOrSelector]");
       if (rest[0] && isRefLike(rest[0]) && !page.getLastSnapshot()) await page.snapshot();
       await page.press(sub, rest[0]);
       console.log(`pressed ${sub}`);
@@ -601,7 +601,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       const dx = Number(sub);
       const dy = Number(rest[0]);
       if (!Number.isFinite(dx) || !Number.isFinite(dy)) {
-        throw new Error("Usage: agentium scroll <dx> <dy> [refOrSelector]");
+        throw new Error("Usage: gordian scroll <dx> <dy> [refOrSelector]");
       }
       if (rest[1] && isRefLike(rest[1]) && !page.getLastSnapshot()) await page.snapshot();
       await page.scroll(dx, dy, rest[1]);
@@ -610,7 +610,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     }
 
     if (cmd === "wait") {
-      if (!sub) throw new Error("Usage: agentium wait <msOrSelector>");
+      if (!sub) throw new Error("Usage: gordian wait <msOrSelector>");
       if (/^\d+$/.test(sub)) {
         await page.waitForTimeout(Number.parseInt(sub, 10));
       } else {
@@ -671,11 +671,11 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         console.log("dismissed dialog");
         return 0;
       }
-      throw new Error("Usage: agentium dialog <accept|dismiss> [promptText]");
+      throw new Error("Usage: gordian dialog <accept|dismiss> [promptText]");
     }
 
     if (cmd === "screenshot") {
-      if (!sub) throw new Error("Usage: agentium screenshot <outPath>");
+      if (!sub) throw new Error("Usage: gordian screenshot <outPath>");
       await page.screenshot({
         path: path.resolve(sub),
         fullPage: hasCliFlag(parsed, "--full-page")
@@ -685,7 +685,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     }
 
     if (cmd === "eval") {
-      if (!sub) throw new Error("Usage: agentium eval <expression>");
+      if (!sub) throw new Error("Usage: gordian eval <expression>");
       const value = await page.evaluate(sub);
       console.log(JSON.stringify(value, null, 2));
       return 0;

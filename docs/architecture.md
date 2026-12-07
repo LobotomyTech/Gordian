@@ -1,8 +1,8 @@
-# Agentium Architecture Specification
+# Gordian Architecture Specification
 
 ## 1. Design Principles
 
-Agentium is built around five foundational decisions derived from diagnosing desktop-coupled agent browser failures:
+Gordian is built around five foundational decisions derived from diagnosing desktop-coupled agent browser failures:
 
 1. **Process Decoupling**: The browser is an independent Chromium daemon managed via OS process lifecycle + standard CDP/WebSocket, never coupled to a desktop Electron/CEF UI or private Mojo IPC.
 2. **Zero Prompt Deadlocks**: Native permission prompts are suppressed at Chromium startup (`--deny-permission-prompts`) and resolved declaratively via CDP `Browser.grantPermissions` / `Browser.setPermission`.
@@ -16,7 +16,7 @@ Agentium is built around five foundational decisions derived from diagnosing des
 
 ```text
 +-------------------+        CDP / WebSocket         +-----------------------------+
-|  Agent / Orchestr | <============================> |   Agentium Runtime Core     |
+|  Agent / Orchestr | <============================> |   Gordian Runtime Core     |
 |  (CLI / SDK / MCP)|     JSON-RPC + Events          |  - PermissionPolicyEngine   |
 +-------------------+                                |  - AccessibilitySnapshotter |
                                                      |  - ContextIsolationManager  |
@@ -32,9 +32,9 @@ Agentium is built around five foundational decisions derived from diagnosing des
 ```
 
 - **No Desktop Shell Lock-in**: Runs cleanly in headless Linux containers, macOS worker nodes, or remote servers.
-- **Latest Upstream Chrome / Chrome for Testing Baseline**: Targets the latest Stable **Google Chrome / Chrome for Testing (CfT)** channel (`last-known-good-versions-with-downloads.json`, milestone `>= 130`) and standard upstream CDP. Agentium deliberately avoids maintaining or compiling legacy/custom-forked Chromium binaries.
+- **Latest Upstream Chrome / Chrome for Testing Baseline**: Targets the latest Stable **Google Chrome / Chrome for Testing (CfT)** channel (`last-known-good-versions-with-downloads.json`, milestone `>= 130`) and standard upstream CDP. Gordian deliberately avoids maintaining or compiling legacy/custom-forked Chromium binaries.
 - **Standard CDP Transport**: Uses `Target`, `Browser`, `Page`, `Accessibility`, `Storage`, `DOM`, and `Input` CDP domains directly over WebSocket.
-- **Deterministic Flag Baseline & Non-Focus-Stealing Execution**: Startup arguments enforce modern upstream Chromium daemon behavior (`--deny-permission-prompts`, `--no-first-run`, `--no-default-browser-check`, `--disable-background-timer-throttling`). By default Agentium runs **headful in the background** (on macOS launched via `open -g -n` with `Target.createTarget({ background: true })` and without `Page.bringToFront`/`Target.activateTarget`) so automation never steals foreground focus; pass `--headless` (`headless: true`) to opt into `--headless=new`.
+- **Deterministic Flag Baseline & Non-Focus-Stealing Execution**: Startup arguments enforce modern upstream Chromium daemon behavior (`--deny-permission-prompts`, `--no-first-run`, `--no-default-browser-check`, `--disable-background-timer-throttling`). By default Gordian runs **headful in the background** (on macOS launched via `open -g -n` with `Target.createTarget({ background: true })` and without `Page.bringToFront`/`Target.activateTarget`) so automation never steals foreground focus; pass `--headless` (`headless: true`) to opt into `--headless=new`.
 
 ---
 
@@ -60,7 +60,7 @@ Chromium permission UI bubbles (`Allow notifications?`, `Know your location?`) a
 
 ### `@ref` Semantic Snapshot (`AccessibilitySnapshotBuilder`)
 
-Raw HTML trees contain excessive CSS/layout wrappers (`<div>`, `<span>`, SVG paths). Agentium transforms CDP `Accessibility.getFullAXTree` output into a compact semantic representation:
+Raw HTML trees contain excessive CSS/layout wrappers (`<div>`, `<span>`, SVG paths). Gordian transforms CDP `Accessibility.getFullAXTree` output into a compact semantic representation:
 
 - **Noise Pruning**: Drops ignored/hidden nodes, `InlineTextBox`, and unlabelled structural `generic`/`none` containers while hoisting meaningful children.
 - **Deterministic `@ref` Assignment**: Assigns sequential `@e1`, `@e2`, ... identifiers to actionable or semantically significant nodes, storing a bidirectional lookup table to `backendDOMNodeId` and `axNodeId`.
@@ -105,7 +105,7 @@ To eliminate account mix-ups ("串号") and destructive cookie clearing across c
 
 ## 6. Unpacked Extensions & Automation Boundaries
 
-Branded Google Chrome (137+) ignores `--load-extension` and rejects foreign `Secure Preferences` MAC signatures when copying extensions across browsers. Agentium solves this via standard CDP:
+Branded Google Chrome (137+) ignores `--load-extension` and rejects foreign `Secure Preferences` MAC signatures when copying extensions across browsers. Gordian solves this via standard CDP:
 
 - **Unpacked Loading (`ExtensionManager`)**: Uses CDP `Extensions.loadUnpacked({ path, enableInIncognito: true })` and `Extensions.uninstall`, supporting both explicit `--extension <dir>` lists and best-effort mounting of `<profileDir>/Extensions/<id>/<version>` directories with per-extension failure isolation.
 - **Direct Extension UI Automation (`TaskSession.openExtensionPage`)**: Opens `chrome-extension://<id>/<page>` (such as `popup.html` or `options.html`) via `Target.createTarget` + `Target.activateTarget`, allowing standard `@ref` `snapshot()` / `click()` / `fill()` control. Content scripts injected into host pages are similarly addressable via `@ref`.
@@ -125,4 +125,4 @@ Human intervention is expensive and should never fire on ordinary popups or perm
 - **Async Suspend & Remote Takeover (`TakeoverCoordinator` + `TakeoverServer`)**:
   - Transitions task lease state: `running` -> `awaiting_human` -> `resumed` | `expired` | `cancelled`.
   - Emits a structured `TakeoverTicket` containing `ticketId`, `taskId`, `browserContextId`, `targetId`, `gateType`, `detectedSignals`, and `takeoverEndpoint` (`http://<host>:<port>/takeover/<ticketId>`).
-  - `TakeoverServer` streams live `Page.startScreencast` frames over an embedded RFC 6455 WebSocket to a dark-mode operator console and forwards live mouse, wheel, keyboard, and OTP text commands via CDP `Input.*`, keeping the isolated `BrowserContext` alive until resolved (`waitForResolution`) or switched to local headful mode (`agentium daemon headful`).
+  - `TakeoverServer` streams live `Page.startScreencast` frames over an embedded RFC 6455 WebSocket to a dark-mode operator console and forwards live mouse, wheel, keyboard, and OTP text commands via CDP `Input.*`, keeping the isolated `BrowserContext` alive until resolved (`waitForResolution`) or switched to local headful mode (`gordian daemon headful`).

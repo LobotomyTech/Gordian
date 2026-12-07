@@ -1,10 +1,10 @@
-# Agentium
+# Gordian
 
 > Agent-native Chromium browser & control runtime with managed permissions, accessibility snapshots, and isolated task contexts.
 
-Agentium is a clean-slate browser runtime designed specifically for AI agents rather than human desktop browsing sessions retrofitted with automation hooks.
+Gordian is a clean-slate browser runtime designed specifically for AI agents rather than human desktop browsing sessions retrofitted with automation hooks.
 
-## Why Agentium?
+## Why Gordian?
 
 Traditional agent browsers (including desktop-coupled wrappers and legacy Playwright/Puppeteer scripts) frequently fail in production due to five structural issues:
 
@@ -16,7 +16,7 @@ Traditional agent browsers (including desktop-coupled wrappers and legacy Playwr
 
 ## Core Architecture
 
-Agentium solves these at the runtime boundary:
+Gordian solves these at the runtime boundary:
 
 - **Standalone Chromium Daemon + Standard CDP/WebSocket**: Launches and supervises upstream **latest Stable Chrome / Chrome for Testing** as an independent OS daemon communicating strictly over standard Chrome DevTools Protocol (CDP) WebSockets—no desktop shell lock-in, no private Mojo IPC, and **no legacy or custom-patched Chromium source fork**.
 - **Automated Native Permission Matrix**: Boots Chromium with `--deny-permission-prompts` as a hard safety floor, then enforces origin-scoped policies deterministically via CDP `Browser.grantPermissions` and `Browser.setPermission`.
@@ -29,20 +29,20 @@ See [docs/architecture.md](./docs/architecture.md) for the full design specifica
 ## Project Layout
 
 ```text
-Agentium/
+Gordian/
 ├── docs/
 │   └── architecture.md        # Detailed runtime architecture & protocol design
 ├── src/
 │   ├── index.ts               # Public runtime & SDK exports
-│   ├── cli.ts                 # `agentium` CLI entrypoint
+│   ├── cli.ts                 # `gordian` CLI entrypoint
 │   ├── cdp/
 │   │   └── client.ts          # Multiplexed CDP over WebSocket client (zero external deps)
 │   ├── daemon/
 │   │   ├── types.ts           # Chrome / Chrome for Testing launch plan & CDP types
 │   │   └── daemon.ts          # Persistent Chrome daemon & connection pool
 │   ├── runtime/
-│   │   ├── agentium.ts        # AgentiumRuntime & TaskSession orchestrator
-│   │   └── page.ts            # EGO-parity AgentiumPage (AX @ref, files, mouse/kbd, eval)
+│   │   ├── gordian.ts        # GordianRuntime & TaskSession orchestrator
+│   │   └── page.ts            # EGO-parity GordianPage (AX @ref, files, mouse/kbd, eval)
 │   ├── permissions/
 │   │   └── policy.ts          # --deny-permission-prompts baseline + CDP permission matrix
 │   ├── snapshot/
@@ -75,39 +75,39 @@ npm run typecheck
 npm test
 
 # Start persistent daemon (default: headful in background without stealing focus; pass --headless for headless)
-agentium daemon start --extension /path/to/unpacked-ext
-agentium daemon start --headless
-agentium daemon restart
-agentium open https://example.com
-agentium snapshot
-agentium fill @e4 "user@example.com"
-agentium upload @e8 /abs/path/to/file.pdf
-agentium click @e10
+gordian daemon start --extension /path/to/unpacked-ext
+gordian daemon start --headless
+gordian daemon restart
+gordian open https://example.com
+gordian snapshot
+gordian fill @e4 "user@example.com"
+gordian upload @e8 /abs/path/to/file.pdf
+gordian click @e10
 
 # Multi-step Node scripting (EGO-parity `taskSpace()` runner)
-agentium run -e '
+gordian run -e '
 const task = await taskSpace("inspect");
 const page = await task.newPage("https://example.com");
 console.log((await page.snapshot()).formatText());
 '
 
 # Human takeover for 2FA / CAPTCHA (live Web UI screencast OR explicit foreground headful Chrome)
-agentium handoff --wait --port 43110
-agentium handoff --headful
-agentium daemon headless
-agentium daemon headful
-agentium daemon stop
+gordian handoff --wait --port 43110
+gordian handoff --headful
+gordian daemon headless
+gordian daemon headful
+gordian daemon stop
 
 # Discover local Chrome / EGO Lite profiles and decrypt macOS cookies on import
-agentium profile discover
-agentium profile import --from ego --name work-ego --decrypt-cookies
+gordian profile discover
+gordian profile import --from ego --name work-ego --decrypt-cookies
 ```
 
 ## Status
 
 **v0.3 implemented and verified end-to-end against local Google Chrome** (`npm test`: 7 suites / 20 tests passing), adding:
-- **Default Headful Non-Focus-Stealing Runtime + Explicit `--headless`**: Launches headful Chrome in the background on macOS via `open -g -n` and creates/drives targets with `Target.createTarget({ background: true })` (never calling `Page.bringToFront` or stealing foreground focus during normal automation; `agentium daemon start --headless` opts into `--headless=new`, and `agentium daemon restart` cleanly restarts the daemon).
-- **Live Visual Takeover Console (`TakeoverServer`)**: Embedded zero-dep HTTP + WebSocket server streaming live CDP `Page.startScreencast` frames to `/takeover/<ticketId>`, relaying live mouse/wheel/keyboard/OTP text back into the suspended isolated `BrowserContext`, plus `agentium handoff --wait` and `agentium daemon headful|headless` switching.
-- **EGO-Parity CLI & Node Script Runner**: `agentium run -e` / `agentium run <script.mjs>` with injected `taskSpace()`, multi-task/multi-tab CLI (`--task`, `tab`, `task`), `select`, `upload`, `hover`, `press`, `scroll`, `wait`, `back`, `reload`, `text`, `dialog`, rich selectors (`loc=role:`, `loc=href:`, `ref=`, `>> nth=`, shadow DOM), and macOS editing key chords (`ControlOrMeta+a/c/v/x/z`).
+- **Default Headful Non-Focus-Stealing Runtime + Explicit `--headless`**: Launches headful Chrome in the background on macOS via `open -g -n` and creates/drives targets with `Target.createTarget({ background: true })` (never calling `Page.bringToFront` or stealing foreground focus during normal automation; `gordian daemon start --headless` opts into `--headless=new`, and `gordian daemon restart` cleanly restarts the daemon).
+- **Live Visual Takeover Console (`TakeoverServer`)**: Embedded zero-dep HTTP + WebSocket server streaming live CDP `Page.startScreencast` frames to `/takeover/<ticketId>`, relaying live mouse/wheel/keyboard/OTP text back into the suspended isolated `BrowserContext`, plus `gordian handoff --wait` and `gordian daemon headful|headless` switching.
+- **EGO-Parity CLI & Node Script Runner**: `gordian run -e` / `gordian run <script.mjs>` with injected `taskSpace()`, multi-task/multi-tab CLI (`--task`, `tab`, `task`), `select`, `upload`, `hover`, `press`, `scroll`, `wait`, `back`, `reload`, `text`, `dialog`, rich selectors (`loc=role:`, `loc=href:`, `ref=`, `>> nth=`, shadow DOM), and macOS editing key chords (`ControlOrMeta+a/c/v/x/z`).
 - **macOS Safe Storage & Resilient Profile Seeding**: Keychain cookie decryption (`PBKDF2-SHA1` + `AES-128-CBC` + Chrome 130+ host-hash prefix support), per-cookie fallback injection via `Storage.setCookies` / `Network.setCookies`, and automatic profile cookie seeding into CLI/task isolated contexts.
 - **`Citro Labs/ego lite` Discovery & Unpacked Extensions**: Profile & extension inventory scanning with `EPERM`/`EACCES` Full Disk Access guidance, CDP `Extensions.loadUnpacked` (`enableInIncognito: true`), `TaskSession.openExtensionPage(id, pagePath)`, and stale `DevToolsActivePort` cleanup.

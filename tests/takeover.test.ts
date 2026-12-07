@@ -47,11 +47,11 @@ describe("stealth & targeted takeover protocol", () => {
       browserContextId: "ctx_42",
       targetId: "target_9",
       assessment,
-      remoteBaseUrl: "https://agentium.local:8443/"
+      remoteBaseUrl: "https://gordian.local:8443/"
     });
 
     assert.equal(ticket.status, "awaiting_human");
-    assert.match(ticket.takeoverEndpoint, /^https:\/\/agentium\.local:8443\/takeover\/tko_/);
+    assert.match(ticket.takeoverEndpoint, /^https:\/\/gordian\.local:8443\/takeover\/tko_/);
 
     const resumed = coordinator.resumeTicket(ticket.ticketId, "Human solved reCAPTCHA");
     assert.equal(resumed.status, "resumed");

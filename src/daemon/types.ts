@@ -1,6 +1,6 @@
 /**
  * Standard CDP transport interface decoupled from desktop Electron/Mojo IPC.
- * Any WebSocket client or mock transport implementing `send` can drive Agentium.
+ * Any WebSocket client or mock transport implementing `send` can drive Gordian.
  */
 export interface CdpClient {
   send<TResult = unknown>(
@@ -17,7 +17,7 @@ export type ChromeReleaseChannel =
 
 /**
  * Upstream Chrome for Testing release metadata endpoints.
- * Agentium tracks standard upstream Chrome / CfT releases and never relies on
+ * Gordian tracks standard upstream Chrome / CfT releases and never relies on
  * legacy or custom-patched Chromium source forks.
  */
 export const CHROME_FOR_TESTING_ENDPOINTS = {
@@ -43,7 +43,7 @@ export interface ChromiumLaunchOptions {
   remoteDebuggingPort?: number;
   /** Run headless (default: false; headful background mode unless explicitly enabled). */
   headless?: boolean;
-  /** Extra Chromium flags appended after Agentium baseline flags. */
+  /** Extra Chromium flags appended after Gordian baseline flags. */
   extraArgs?: readonly string[];
   /** Enable CDP stealth launch flags (default: true). */
   enableStealthFlags?: boolean;
@@ -66,7 +66,7 @@ export interface ChromeLaunchPlan {
  * Mandatory baseline flags ensuring Chromium never stalls on first-run dialogs
  * or native permission prompts, and exposes standard CDP over WebSocket.
  */
-export const AGENTIUM_BASELINE_FLAGS: readonly string[] = [
+export const GORDIAN_BASELINE_FLAGS: readonly string[] = [
   "--deny-permission-prompts",
   "--no-first-run",
   "--no-default-browser-check",
@@ -87,7 +87,7 @@ export function buildChromiumLaunchArgs(options: ChromiumLaunchOptions): string[
   const enableStealth = options.enableStealthFlags ?? true;
 
   const args: string[] = [
-    ...AGENTIUM_BASELINE_FLAGS,
+    ...GORDIAN_BASELINE_FLAGS,
     `--remote-debugging-port=${port}`,
     `--user-data-dir=${options.userDataDir}`
   ];

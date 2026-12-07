@@ -210,7 +210,7 @@ export async function discoverLocalBrowserProfiles(
 }
 
 /**
- * Copy a local Chrome or EGO Lite profile into an isolated Agentium persistent profile directory,
+ * Copy a local Chrome or EGO Lite profile into an isolated Gordian persistent profile directory,
  * skipping Chromium singleton locks so the source browser profile is never locked or mutated.
  * Optionally decrypts macOS Keychain-encrypted Cookies into a 0600 cookie template file.
  */
@@ -291,7 +291,7 @@ export async function importLocalBrowserProfile(options: {
     }
 
     const decrypted = await readDecryptedCookiesFromProfile(readOpts);
-    const cookieTemplatePath = path.join(targetDir, "agentium-cookies.json");
+    const cookieTemplatePath = path.join(targetDir, "gordian-cookies.json");
     await writeFile(cookieTemplatePath, JSON.stringify(decrypted.cookies), {
       encoding: "utf8",
       mode: 0o600
@@ -301,7 +301,7 @@ export async function importLocalBrowserProfile(options: {
   }
 
   await writeFile(
-    path.join(targetDir, "agentium-profile.json"),
+    path.join(targetDir, "gordian-profile.json"),
     JSON.stringify(record, null, 2),
     "utf8"
   );
@@ -324,7 +324,7 @@ export async function listManagedProfiles(
       continue;
     }
     const dir = path.join(profilesRoot, entry.name);
-    const metaPath = path.join(dir, "agentium-profile.json");
+    const metaPath = path.join(dir, "gordian-profile.json");
     let metadata: ImportedProfileRecord | undefined;
     if (existsSync(metaPath)) {
       try {

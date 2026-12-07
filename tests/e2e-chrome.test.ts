@@ -8,8 +8,8 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
-  AgentiumDaemon,
-  AgentiumRuntime,
+  GordianDaemon,
+  GordianRuntime,
   findInstalledChromeExecutable,
   resolveChromeLaunchPlan
 } from "../src/index.js";
@@ -24,10 +24,10 @@ describe("real Chrome E2E & performance benchmark", { skip: !chromeExecutable },
   let server: http.Server;
   let baseUrl = "";
   let tmpDir = "";
-  let runtime: AgentiumRuntime;
+  let runtime: GordianRuntime;
 
   before(async () => {
-    tmpDir = await mkdtemp(path.join(os.tmpdir(), "agentium-e2e-"));
+    tmpDir = await mkdtemp(path.join(os.tmpdir(), "gordian-e2e-"));
 
     server = http.createServer((req, res) => {
       const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -46,7 +46,7 @@ describe("real Chrome E2E & performance benchmark", { skip: !chromeExecutable },
           "content-type": "text/plain; charset=utf-8",
           "content-disposition": 'attachment; filename="sample.txt"'
         });
-        res.end("agentium-isolated-download-ok\n");
+        res.end("gordian-isolated-download-ok\n");
         return;
       }
 
@@ -69,9 +69,9 @@ describe("real Chrome E2E & performance benchmark", { skip: !chromeExecutable },
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       res.end(`<!doctype html>
         <html>
-          <head><title>Agentium E2E Harness</title></head>
+          <head><title>Gordian E2E Harness</title></head>
           <body style="height: 1800px;">
-            <h1>Agentium Test Surface</h1>
+            <h1>Gordian Test Surface</h1>
             <form onsubmit="event.preventDefault(); document.getElementById('form-status').textContent = document.getElementById('name-input').value + ':' + document.getElementById('role-select').value;">
               <label for="name-input">Full Name</label>
               <input id="name-input" type="text" />
@@ -129,7 +129,7 @@ describe("real Chrome E2E & performance benchmark", { skip: !chromeExecutable },
     }
     baseUrl = `http://127.0.0.1:${addr.port}`;
 
-    runtime = new AgentiumRuntime({
+    runtime = new GordianRuntime({
       daemon: {
         stateDir: path.join(tmpDir, "state"),
         headless: true
@@ -232,7 +232,7 @@ describe("real Chrome E2E & performance benchmark", { skip: !chromeExecutable },
     assert.equal(dl.suggestedFilename, "sample.txt");
     const savedPath = await dl.saveAs(path.join(tmpDir, "verified-download.txt"));
     assert.equal(existsSync(savedPath), true);
-    assert.equal(await readFile(savedPath, "utf8"), "agentium-isolated-download-ok\n");
+    assert.equal(await readFile(savedPath, "utf8"), "gordian-isolated-download-ok\n");
 
     // 4. Geolocation permission auto-handling: never prompts or hangs!
     const tGeo = performance.now();
@@ -340,7 +340,7 @@ describe("real Chrome E2E & performance benchmark", { skip: !chromeExecutable },
       "utf8"
     );
 
-    const daemon = new AgentiumDaemon({
+    const daemon = new GordianDaemon({
       stateDir: restartStateDir,
       userDataDir: sharedUserDir,
       headless: true
@@ -375,7 +375,7 @@ describe("real Chrome E2E & performance benchmark", { skip: !chromeExecutable },
       JSON.stringify(
         {
           manifest_version: 3,
-          name: "Agentium E2E Ext",
+          name: "Gordian E2E Ext",
           version: "1.0.0",
           action: { default_popup: "popup.html" },
           content_scripts: [
@@ -407,13 +407,13 @@ describe("real Chrome E2E & performance benchmark", { skip: !chromeExecutable },
     await writeFile(
       path.join(extRoot, "content.js"),
       `const btn = document.createElement("button");
-       btn.id = "agentium-ext-injected-btn";
+       btn.id = "gordian-ext-injected-btn";
        btn.textContent = "Injected By Extension";
        btn.addEventListener("click", () => { btn.textContent = "Clicked Injected"; });
        document.body.appendChild(btn);`
     );
 
-    const extRuntime = new AgentiumRuntime({
+    const extRuntime = new GordianRuntime({
       daemon: {
         stateDir: path.join(tmpDir, "ext-runtime-state"),
         headless: true
@@ -446,7 +446,7 @@ describe("real Chrome E2E & performance benchmark", { skip: !chromeExecutable },
 
       // 2. Host page content script injection + @ref click + Network.setCookies injection
       const hostPage = await task.newPage(baseUrl);
-      await hostPage.waitForSelector("#agentium-ext-injected-btn", 5000);
+      await hostPage.waitForSelector("#gordian-ext-injected-btn", 5000);
       const hostSnap = await hostPage.snapshot();
       const injectedRef = [...hostSnap.refMap.values()].find(
         (n) => n.role === "button" && n.name === "Injected By Extension"
@@ -455,7 +455,7 @@ describe("real Chrome E2E & performance benchmark", { skip: !chromeExecutable },
       await hostPage.click(injectedRef);
       assert.equal(
         await hostPage.evaluate(
-          () => document.getElementById("agentium-ext-injected-btn")?.textContent
+          () => document.getElementById("gordian-ext-injected-btn")?.textContent
         ),
         "Clicked Injected"
       );
@@ -475,7 +475,7 @@ describe("real Chrome E2E & performance benchmark", { skip: !chromeExecutable },
   });
 
   it("serves live TakeoverServer Web UI + WebSocket screencast and relays clicks to resolve 2FA/CAPTCHA", async () => {
-    const tkoRuntime = new AgentiumRuntime({
+    const tkoRuntime = new GordianRuntime({
       daemon: {
         stateDir: path.join(tmpDir, "tko-state"),
         headless: true
@@ -496,7 +496,7 @@ describe("real Chrome E2E & performance benchmark", { skip: !chromeExecutable },
       assert.ok(ticket.takeoverEndpoint.startsWith(baseTakeover));
 
       const pageHtml = await (await fetch(ticket.takeoverEndpoint)).text();
-      assert.match(pageHtml, /AGENTIUM \/\/ TAKEOVER/);
+      assert.match(pageHtml, /GORDIAN \/\/ TAKEOVER/);
       assert.match(pageHtml, /Mark Resolved/);
 
       const pngResp = await fetch(`${baseTakeover}/api/tickets/${ticket.ticketId}/screenshot`);
@@ -565,7 +565,7 @@ describe("real Chrome E2E & performance benchmark", { skip: !chromeExecutable },
     await mkdir(cliProfileDir, { recursive: true });
     const domain = new URL(baseUrl).hostname;
     await writeFile(
-      path.join(cliProfileDir, "agentium-cookies.json"),
+      path.join(cliProfileDir, "gordian-cookies.json"),
       JSON.stringify([{ name: "cli_session", value: "p8_seeded_ok", domain, path: "/" }]),
       { encoding: "utf8", mode: 0o600 }
     );

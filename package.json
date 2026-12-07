@@ -1,13 +1,13 @@
 {
-  "name": "@lobotomytech/agentium",
-  "version": "0.2.0",
+  "name": "@lobotomytech/gordian",
+  "version": "0.3.0",
   "description": "Agent-native Chromium browser & control runtime with managed permissions, accessibility snapshots, and isolated task contexts.",
   "license": "MIT",
   "type": "module",
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",
   "bin": {
-    "agentium": "./dist/src/cli.js"
+    "gordian": "./dist/src/cli.js"
   },
   "exports": {
     ".": {
@@ -24,7 +24,7 @@
   "engines": {
     "node": ">=20.0.0"
   },
-  "agentium": {
+  "gordian": {
     "runtimeTarget": "chrome-for-testing",
     "channel": "Stable",
     "minimumChromeMilestone": 130,

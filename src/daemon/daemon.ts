@@ -22,8 +22,8 @@ export interface DaemonStateRecord extends DaemonEndpoint {
   controlSocketPath?: string;
 }
 
-export interface AgentiumDaemonOptions {
-  /** Base state directory for daemon.json & default profile (default: ~/.agentium). */
+export interface GordianDaemonOptions {
+  /** Base state directory for daemon.json & default profile (default: ~/.gordian). */
   stateDir?: string;
   /** User data directory passed to Chrome (default: <stateDir>/profiles/default). */
   userDataDir?: string;
@@ -46,7 +46,7 @@ export interface AgentiumDaemonOptions {
 }
 
 export function getDefaultStateDir(): string {
-  return path.join(os.homedir(), ".agentium");
+  return path.join(os.homedir(), ".gordian");
 }
 
 export function findInstalledChromeExecutable(
@@ -73,15 +73,15 @@ function isProcessAlive(pid: number): boolean {
  * Persistent Chrome daemon & CDP WebSocket connection pool.
  * Eliminates per-CLI cold starts and exposes headless/headful switching on the same profile.
  */
-export class AgentiumDaemon {
+export class GordianDaemon {
   readonly stateDir: string;
   readonly stateFilePath: string;
-  private options: AgentiumDaemonOptions;
+  private options: GordianDaemonOptions;
   private process: ChildProcess | undefined;
   private state: DaemonStateRecord | undefined;
   private browserClient: WebSocketCdpClient | undefined;
 
-  constructor(options: AgentiumDaemonOptions = {}) {
+  constructor(options: GordianDaemonOptions = {}) {
     this.stateDir = options.stateDir ?? getDefaultStateDir();
     this.stateFilePath = path.join(this.stateDir, "daemon.json");
     this.options = { ...options };
