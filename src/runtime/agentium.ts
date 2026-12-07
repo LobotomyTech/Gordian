@@ -28,6 +28,7 @@ import {
   type ChallengeAssessment,
   type TakeoverTicket
 } from "../takeover/protocol.js";
+import { TakeoverServer } from "../takeover/server.js";
 import { AgentiumPage } from "./page.js";
 
 export interface CreateTaskOptions {
@@ -45,6 +46,10 @@ export interface AgentiumRuntimeOptions {
   registry?: ProfileTemplateRegistry;
   defaultPermissions?: PermissionMatrixConfig;
   remoteTakeoverBaseUrl?: string;
+  /** Start an embedded HTTP/WebSocket live takeover server on `start()`. */
+  enableTakeoverServer?: boolean;
+  takeoverServerPort?: number;
+  takeoverServerHost?: string;
   /** Unpacked extension directories to load via CDP `Extensions.loadUnpacked` on start. */
   extensions?: readonly string[];
   /** Scan `<userDataDir>/Default/Extensions` and mount compatible unpacked extensions on start. */
@@ -236,9 +241,74 @@ export class TaskSession {
     });
   }
 
+  async waitForPopup(
+    trigger: () => Promise<void>,
+    timeoutMs = 15_000
+  ): Promise<AgentiumPage> {
+    const knownTargets = new Set(this.pages().map((p) => p.targetId));
+    const popupPromise = this.cdp.waitForEvent<{
+      targetInfo: {
+        targetId: string;
+        type: string;
+        browserContextId?: string;
+        openerId?: string;
+      };
+    }>(
+      "Target.targetCreated",
+      (params) => {
+        const info = params.targetInfo;
+        return (
+          info?.type === "page" &&
+          !knownTargets.has(info.targetId) &&
+          (info.browserContextId === this.lease.browserContextId ||
+            (info.openerId !== undefined && knownTargets.has(info.openerId)))
+        );
+      },
+      timeoutMs
+    );
+
+    await trigger();
+    const { params } = await popupPromise;
+    const targetId = params.targetInfo.targetId;
+    const attached = await this.cdp.send<{ sessionId: string }>("Target.attachToTarget", {
+      targetId,
+      flatten: true
+    });
+
+    this.pageSeq += 1;
+    const label = `p${this.pageSeq}`;
+    const pageOpts: ConstructorParameters<typeof AgentiumPage>[0] = {
+      cdp: this.cdp,
+      sessionId: attached.sessionId,
+      targetId,
+      browserContextId: this.lease.browserContextId,
+      label,
+      permissionEngine: this.permissions
+    };
+    if (this.lease.downloadDir !== undefined) {
+      pageOpts.downloadDir = this.lease.downloadDir;
+    }
+    if (this.stealth !== undefined) {
+      pageOpts.stealth = this.stealth;
+    }
+
+    const page = new AgentiumPage(pageOpts);
+    await page.init();
+    this.pageMap.set(label, page);
+    return page;
+  }
+
   resume(ticketId: string, note?: string): TakeoverTicket {
     const ticket = this.takeover.resumeTicket(ticketId, note);
     this.isolation.markResumed(this.taskId);
+    return ticket;
+  }
+
+  async waitForTakeover(ticketId: string, timeoutMs?: number): Promise<TakeoverTicket> {
+    const ticket = await this.takeover.waitForResolution(ticketId, timeoutMs);
+    if (ticket.status === "resumed") {
+      this.isolation.markResumed(this.taskId);
+    }
     return ticket;
   }
 
@@ -259,10 +329,14 @@ export class AgentiumRuntime {
   readonly extensions: ExtensionManager;
 
   private readonly defaultPermissions: PermissionMatrixConfig | undefined;
-  private readonly remoteTakeoverBaseUrl: string;
+  private remoteTakeoverBaseUrl: string;
+  private readonly enableTakeoverServer: boolean;
+  private readonly takeoverServerPort: number;
+  private readonly takeoverServerHost: string;
   private readonly configuredExtensions: readonly string[];
   private readonly loadProfileExtensions: boolean;
   private isolation: ContextIsolationManager | undefined;
+  private takeoverServer: TakeoverServer | undefined;
   private extensionReport: ExtensionLoadReport = { loaded: [], failed: [] };
   private extensionsInitialized = false;
   private readonly tasks = new Map<string, TaskSession>();
@@ -278,6 +352,9 @@ export class AgentiumRuntime {
     this.defaultPermissions = options.defaultPermissions;
     this.remoteTakeoverBaseUrl =
       options.remoteTakeoverBaseUrl ?? "http://127.0.0.1:43110";
+    this.enableTakeoverServer = options.enableTakeoverServer ?? false;
+    this.takeoverServerPort = options.takeoverServerPort ?? 43110;
+    this.takeoverServerHost = options.takeoverServerHost ?? "127.0.0.1";
     this.configuredExtensions = options.extensions ?? [];
     this.loadProfileExtensions = options.loadProfileExtensions ?? false;
   }
@@ -285,8 +362,24 @@ export class AgentiumRuntime {
   async start(): Promise<void> {
     const state = await this.daemon.start();
     const cdp = await this.daemon.getClient();
+    await cdp.send("Target.setDiscoverTargets", { discover: true }).catch(() => undefined);
     if (!this.isolation) {
       this.isolation = new ContextIsolationManager(cdp, this.registry);
+    }
+    if (!this.registry.get("profile") && existsSync(path.join(state.userDataDir, "agentium-cookies.json"))) {
+      await this.registerImportedProfileTemplate(state.userDataDir, "profile");
+    }
+    if (this.enableTakeoverServer && !this.takeoverServer) {
+      this.takeoverServer = new TakeoverServer({
+        coordinator: this.takeover,
+        getCdpClient: () => this.daemon.getClient(),
+        host: this.takeoverServerHost,
+        port: this.takeoverServerPort,
+        onResolve: (ticket) => {
+          this.isolation?.markResumed(ticket.taskId);
+        }
+      });
+      this.remoteTakeoverBaseUrl = await this.takeoverServer.start();
     }
     if (!this.extensionsInitialized) {
       this.extensionsInitialized = true;
@@ -303,6 +396,10 @@ export class AgentiumRuntime {
         failed: [...explicitReport.failed, ...profileReport.failed]
       };
     }
+  }
+
+  getTakeoverServer(): TakeoverServer | undefined {
+    return this.takeoverServer;
   }
 
   async loadExtension(extensionPath: string): Promise<LoadedExtension> {
@@ -390,7 +487,15 @@ export class AgentiumRuntime {
     return this.tasks.get(taskId);
   }
 
+  listTasks(): TaskSession[] {
+    return [...this.tasks.values()];
+  }
+
   async close(): Promise<void> {
+    if (this.takeoverServer) {
+      await this.takeoverServer.stop().catch(() => undefined);
+      this.takeoverServer = undefined;
+    }
     for (const task of [...this.tasks.values()]) {
       await task.finish().catch(() => undefined);
     }

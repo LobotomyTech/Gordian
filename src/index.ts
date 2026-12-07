@@ -9,5 +9,6 @@ export * from "./context/profile-store.js";
 export * from "./context/cookie-import.js";
 export * from "./extensions/manager.js";
 export * from "./takeover/protocol.js";
+export * from "./takeover/server.js";
 export * from "./runtime/page.js";
 export * from "./runtime/agentium.js";

@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
+import { closeSync, existsSync, openSync } from "node:fs";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -195,11 +195,19 @@ export class AgentiumDaemon {
         return undefined;
       }
 
-      const client = new WebSocketCdpClient(record.webSocketDebuggerUrl, {
-        requestTimeoutMs: 3000
-      });
-      await client.connect();
-      await client.send("Browser.getVersion");
+      const client = new WebSocketCdpClient(record.webSocketDebuggerUrl);
+      try {
+        await client.connect();
+        await Promise.race([
+          client.send("Browser.getVersion"),
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error("Daemon health probe timed out")), 3000)
+          )
+        ]);
+      } catch (err) {
+        await client.close().catch(() => undefined);
+        throw err;
+      }
       this.browserClient = client;
       this.state = record;
       return record;
@@ -242,10 +250,15 @@ export class AgentiumDaemon {
 
     const spawnStartedAtMs = Date.now();
     const detached = this.options.detached ?? false;
+    const chromeLogPath = detached ? path.join(this.stateDir, "chrome.log") : undefined;
+    const logFd = chromeLogPath ? openSync(chromeLogPath, "w") : undefined;
     const child = spawn(executablePath, plan.args, {
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: logFd !== undefined ? ["ignore", logFd, logFd] : ["ignore", "pipe", "pipe"],
       detached
     });
+    if (logFd !== undefined) {
+      closeSync(logFd);
+    }
     if (detached) {
       child.unref();
     }
@@ -255,7 +268,8 @@ export class AgentiumDaemon {
       child,
       userDataDir,
       this.options.startupTimeoutMs ?? 15_000,
-      spawnStartedAtMs
+      spawnStartedAtMs,
+      chromeLogPath
     );
 
     if (!child.pid) {
@@ -285,7 +299,8 @@ export class AgentiumDaemon {
     child: ChildProcess,
     userDataDir: string,
     timeoutMs: number,
-    spawnStartedAtMs: number
+    spawnStartedAtMs: number,
+    chromeLogPath?: string
   ): Promise<string> {
     return new Promise((resolve, reject) => {
       let stderrBuf = "";
@@ -316,19 +331,36 @@ export class AgentiumDaemon {
       };
 
       const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
-        finish(
-          new Error(
-            `Chrome exited before exposing CDP (code=${code}, signal=${signal}): ${stderrBuf.slice(-400)}`
-          )
-        );
+        void (async () => {
+          if (chromeLogPath && existsSync(chromeLogPath)) {
+            stderrBuf = await readFile(chromeLogPath, "utf8").catch(() => stderrBuf);
+          }
+          finish(
+            new Error(
+              `Chrome exited before exposing CDP (code=${code}, signal=${signal}): ${stderrBuf.slice(-400)}`
+            )
+          );
+        })();
       };
 
       child.stderr?.on("data", onStderr);
       child.once("exit", onExit);
 
-      // Backup discovery via DevToolsActivePort file in case stderr buffering delays output.
+      // Backup discovery via DevToolsActivePort file (and detached chrome.log) in case stderr buffering delays output.
       const activePortPath = path.join(userDataDir, "DevToolsActivePort");
       const activePortPoller = setInterval(async () => {
+        if (chromeLogPath && existsSync(chromeLogPath)) {
+          try {
+            const logText = await readFile(chromeLogPath, "utf8");
+            const match = logText.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+            if (match?.[1]) {
+              finish(undefined, match[1]);
+              return;
+            }
+          } catch {
+            // Retry on next tick.
+          }
+        }
         if (!existsSync(activePortPath)) {
           return;
         }
@@ -347,7 +379,10 @@ export class AgentiumDaemon {
         }
       }, 50);
 
-      const timer = setTimeout(() => {
+      const timer = setTimeout(async () => {
+        if (chromeLogPath && existsSync(chromeLogPath)) {
+          stderrBuf = await readFile(chromeLogPath, "utf8").catch(() => stderrBuf);
+        }
         finish(
           new Error(
             `Timed out (${timeoutMs}ms) waiting for Chrome DevTools WebSocket URL. Stderr: ${stderrBuf.slice(-400)}`

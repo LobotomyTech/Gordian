@@ -69,6 +69,27 @@ export interface PageFetchResult {
   body: string;
 }
 
+export interface DialogInfo {
+  type: string;
+  message: string;
+  defaultPrompt?: string;
+  url: string;
+}
+
+export interface PersistedRefEntry {
+  ref: string;
+  axNodeId: string;
+  backendDOMNodeId?: number;
+  frameId?: string;
+  role: string;
+  name: string;
+}
+
+export interface WaitForSelectorOptions {
+  timeoutMs?: number;
+  state?: "attached" | "visible";
+}
+
 interface FrameTreeNode {
   frame: { id: string; parentId?: string; url: string };
   childFrames?: FrameTreeNode[];
@@ -95,6 +116,7 @@ export class AgentiumPage {
   private readonly stealth: StealthProfile | false;
   private readonly snapshotBuilder = new AccessibilitySnapshotBuilder();
   private lastSnapshot: AccessibilitySnapshot | undefined;
+  private pendingDialog: DialogInfo | undefined;
   private initialized = false;
 
   readonly mouse: {
@@ -111,6 +133,7 @@ export class AgentiumPage {
     press: (key: string) => Promise<void>;
     type: (text: string) => Promise<void>;
     insertText: (text: string) => Promise<void>;
+    paste: (text: string) => Promise<void>;
   };
 
   constructor(options: AgentiumPageOptions) {
@@ -179,14 +202,25 @@ export class AgentiumPage {
 
     this.keyboard = {
       down: async (key) => {
-        await this.send("Input.dispatchKeyEvent", { type: "keyDown", key });
+        const def = resolveKeyInput(key);
+        await this.send("Input.dispatchKeyEvent", {
+          type: "keyDown",
+          key: def.key,
+          code: def.code,
+          windowsVirtualKeyCode: def.keyCode
+        });
       },
       up: async (key) => {
-        await this.send("Input.dispatchKeyEvent", { type: "keyUp", key });
+        const def = resolveKeyInput(key);
+        await this.send("Input.dispatchKeyEvent", {
+          type: "keyUp",
+          key: def.key,
+          code: def.code,
+          windowsVirtualKeyCode: def.keyCode
+        });
       },
       press: async (key) => {
-        await this.send("Input.dispatchKeyEvent", { type: "keyDown", key });
-        await this.send("Input.dispatchKeyEvent", { type: "keyUp", key });
+        await this.dispatchKeyChord(key);
       },
       type: async (text) => {
         for (const ch of text) {
@@ -194,6 +228,9 @@ export class AgentiumPage {
         }
       },
       insertText: async (text) => {
+        await this.send("Input.insertText", { text });
+      },
+      paste: async (text) => {
         await this.send("Input.insertText", { text });
       }
     };
@@ -207,6 +244,25 @@ export class AgentiumPage {
     await this.send("Page.enable");
     await this.send("DOM.enable");
     await this.send("Accessibility.enable");
+
+    this.cdp.on("Page.javascriptDialogOpening", (params, sid) => {
+      if (sid === this.sessionId) {
+        const info: DialogInfo = {
+          type: String(params.type ?? "alert"),
+          message: String(params.message ?? ""),
+          url: String(params.url ?? "")
+        };
+        if (typeof params.defaultPrompt === "string") {
+          info.defaultPrompt = params.defaultPrompt;
+        }
+        this.pendingDialog = info;
+      }
+    });
+    this.cdp.on("Page.javascriptDialogClosed", (_params, sid) => {
+      if (sid === this.sessionId) {
+        this.pendingDialog = undefined;
+      }
+    });
 
     if (this.stealth !== false) {
       await applyCdpStealth(this.cdp, this.stealth, this.sessionId);
@@ -271,6 +327,74 @@ export class AgentiumPage {
     return this.evaluate<string>(() => document.title);
   }
 
+  async info(): Promise<{
+    label: string;
+    targetId: string;
+    browserContextId: string;
+    url: string;
+    title: string;
+    dialog?: DialogInfo;
+  }> {
+    const [url, title] = await Promise.all([this.url(), this.title()]);
+    const out: {
+      label: string;
+      targetId: string;
+      browserContextId: string;
+      url: string;
+      title: string;
+      dialog?: DialogInfo;
+    } = {
+      label: this.label,
+      targetId: this.targetId,
+      browserContextId: this.browserContextId,
+      url,
+      title
+    };
+    if (this.pendingDialog) {
+      out.dialog = this.pendingDialog;
+    }
+    return out;
+  }
+
+  async back(): Promise<void> {
+    const hist = await this.send<{ currentIndex: number; entries: Array<{ id: number }> }>(
+      "Page.getNavigationHistory"
+    );
+    const prev = hist.entries[hist.currentIndex - 1];
+    if (!prev) {
+      throw new Error("No previous entry in page navigation history.");
+    }
+    await this.send("Page.navigateToHistoryEntry", { entryId: prev.id });
+    await this.waitForLoadState("domcontentloaded");
+    this.lastSnapshot = undefined;
+  }
+
+  async forward(): Promise<void> {
+    const hist = await this.send<{ currentIndex: number; entries: Array<{ id: number }> }>(
+      "Page.getNavigationHistory"
+    );
+    const next = hist.entries[hist.currentIndex + 1];
+    if (!next) {
+      throw new Error("No forward entry in page navigation history.");
+    }
+    await this.send("Page.navigateToHistoryEntry", { entryId: next.id });
+    await this.waitForLoadState("domcontentloaded");
+    this.lastSnapshot = undefined;
+  }
+
+  async text(target?: string): Promise<string> {
+    if (!target) {
+      return this.evaluate<string>(() => (document.body?.innerText ?? "").trim());
+    }
+    const el = await this.resolveTarget(target);
+    const res = await this.send<{ result?: { value?: string } }>("Runtime.callFunctionOn", {
+      objectId: el.objectId,
+      returnByValue: true,
+      functionDeclaration: `function() { return (this.innerText || this.textContent || "").trim(); }`
+    });
+    return res.result?.value ?? "";
+  }
+
   async waitForTimeout(ms: number): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, ms));
   }
@@ -309,17 +433,42 @@ export class AgentiumPage {
     throw new Error(`Timed out (${timeoutMs}ms) waiting for URL match`);
   }
 
-  async waitForSelector(selector: string, timeoutMs = 15_000): Promise<void> {
+  async waitForSelector(
+    selector: string,
+    optionsOrTimeout: number | WaitForSelectorOptions = 15_000
+  ): Promise<void> {
+    const timeoutMs =
+      typeof optionsOrTimeout === "number"
+        ? optionsOrTimeout
+        : (optionsOrTimeout.timeoutMs ?? 15_000);
+    const state =
+      typeof optionsOrTimeout === "number" ? "attached" : (optionsOrTimeout.state ?? "attached");
     const deadline = Date.now() + timeoutMs;
+
     while (Date.now() < deadline) {
       try {
-        await this.resolveTarget(selector);
-        return;
+        const el = await this.resolveTarget(selector);
+        if (state === "attached") {
+          return;
+        }
+        const vis = await this.send<{ result?: { value?: boolean } }>("Runtime.callFunctionOn", {
+          objectId: el.objectId,
+          returnByValue: true,
+          functionDeclaration: `function() {
+            const style = window.getComputedStyle(this);
+            const r = this.getBoundingClientRect();
+            return style.display !== "none" && style.visibility !== "hidden" && (r.width > 0 || r.height > 0);
+          }`
+        });
+        if (vis.result?.value) {
+          return;
+        }
       } catch {
-        await this.waitForTimeout(50);
+        // Retry until visible/attached or timeout.
       }
+      await this.waitForTimeout(50);
     }
-    throw new Error(`Timed out (${timeoutMs}ms) waiting for selector: ${selector}`);
+    throw new Error(`Timed out (${timeoutMs}ms) waiting for selector (${state}): ${selector}`);
   }
 
   async waitForFunction<TArg = unknown>(
@@ -535,8 +684,43 @@ export class AgentiumPage {
   async setInputFiles(target: string, files: string | readonly string[]): Promise<void> {
     const el = await this.resolveTarget(target);
     const fileList = Array.isArray(files) ? [...files] : [files];
+
+    // AX snapshots for <input type="file"> often point to the inner UA shadow button;
+    // unwrap to the owning <input type="file"> element when present.
+    const resolvedInput = await this.send<{ result?: { objectId?: string } }>(
+      "Runtime.callFunctionOn",
+      {
+        objectId: el.objectId,
+        returnByValue: false,
+        functionDeclaration: `function() {
+          if (this instanceof HTMLInputElement && this.type === "file") return this;
+          const root = this.getRootNode && this.getRootNode();
+          if (root && root.host instanceof HTMLInputElement && root.host.type === "file") {
+            return root.host;
+          }
+          if (this.closest) {
+            const up = this.closest("input[type='file']");
+            if (up) return up;
+          }
+          if (this.querySelector) {
+            const down = this.querySelector("input[type='file']");
+            if (down) return down;
+          }
+          return this;
+        }`
+      }
+    );
+
+    let backendNodeId = el.backendDOMNodeId;
+    if (resolvedInput.result?.objectId) {
+      const described = await this.send<{ node: { backendNodeId: number } }>("DOM.describeNode", {
+        objectId: resolvedInput.result.objectId
+      });
+      backendNodeId = described.node.backendNodeId;
+    }
+
     await this.send("DOM.setFileInputFiles", {
-      backendNodeId: el.backendDOMNodeId,
+      backendNodeId,
       files: fileList
     });
   }
@@ -723,6 +907,49 @@ export class AgentiumPage {
     return this.lastSnapshot;
   }
 
+  exportSnapshotRefs(): PersistedRefEntry[] {
+    if (!this.lastSnapshot) {
+      return [];
+    }
+    const out: PersistedRefEntry[] = [];
+    for (const node of this.lastSnapshot.refMap.values()) {
+      const entry: PersistedRefEntry = {
+        ref: node.ref,
+        axNodeId: node.axNodeId,
+        role: node.role,
+        name: node.name
+      };
+      if (node.backendDOMNodeId !== undefined) entry.backendDOMNodeId = node.backendDOMNodeId;
+      if (node.frameId !== undefined) entry.frameId = node.frameId;
+      out.push(entry);
+    }
+    return out;
+  }
+
+  restoreSnapshotRefs(entries: readonly PersistedRefEntry[]): void {
+    const refMap = new Map<string, SnapshotNode>();
+    for (const entry of entries) {
+      const node: SnapshotNode = {
+        ref: entry.ref,
+        axNodeId: entry.axNodeId,
+        role: entry.role,
+        name: entry.name,
+        states: [],
+        children: []
+      };
+      if (entry.backendDOMNodeId !== undefined) node.backendDOMNodeId = entry.backendDOMNodeId;
+      if (entry.frameId !== undefined) node.frameId = entry.frameId;
+      refMap.set(entry.ref, node);
+    }
+    this.lastSnapshot = {
+      nodes: [],
+      refMap,
+      stats: { rawNodeCount: refMap.size, retainedNodeCount: refMap.size },
+      resolveRef: (ref: string) => refMap.get(ref.startsWith("@") ? ref : `@${ref}`),
+      formatText: () => ""
+    };
+  }
+
   private async applyPermissionsForUrl(url: string): Promise<void> {
     if (!url.startsWith("http://") && !url.startsWith("https://")) {
       return;
@@ -735,9 +962,94 @@ export class AgentiumPage {
     }
   }
 
+  private async dispatchKeyChord(chord: string): Promise<void> {
+    const parts = chord
+      .split("+")
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (parts.length === 0) {
+      return;
+    }
+
+    const rawMain = parts[parts.length - 1]!;
+    const modParts = parts.slice(0, -1).map((m) =>
+      m === "ControlOrMeta" ? (process.platform === "darwin" ? "Meta" : "Control") : m
+    );
+
+    let modifiers = 0;
+    for (const mod of modParts) {
+      if (mod === "Alt") modifiers |= 1;
+      else if (mod === "Control") modifiers |= 2;
+      else if (mod === "Meta") modifiers |= 4;
+      else if (mod === "Shift") modifiers |= 8;
+    }
+
+    for (const mod of modParts) {
+      const modDef = resolveKeyInput(mod);
+      await this.send("Input.dispatchKeyEvent", {
+        type: "keyDown",
+        key: modDef.key,
+        code: modDef.code,
+        windowsVirtualKeyCode: modDef.keyCode,
+        modifiers
+      });
+    }
+
+    const mainDef = resolveKeyInput(rawMain);
+    const primaryModifier = process.platform === "darwin" ? 4 : 2;
+    const editingCommands: Record<string, string> = {
+      a: "selectAll",
+      c: "copy",
+      x: "cut",
+      v: "paste",
+      z: "undo"
+    };
+    const downParams: Record<string, unknown> = {
+      type: "keyDown",
+      key: mainDef.key,
+      code: mainDef.code,
+      windowsVirtualKeyCode: mainDef.keyCode,
+      modifiers
+    };
+    const cmd = modifiers === primaryModifier ? editingCommands[mainDef.key.toLowerCase()] : undefined;
+    if (cmd) {
+      downParams.commands = [cmd];
+    }
+    if (mainDef.text && modifiers === 0) {
+      downParams.text = mainDef.text;
+    }
+    await this.send("Input.dispatchKeyEvent", downParams);
+    if (mainDef.text && modifiers === 0) {
+      await this.send("Input.dispatchKeyEvent", {
+        type: "char",
+        text: mainDef.text,
+        modifiers
+      });
+    }
+    await this.send("Input.dispatchKeyEvent", {
+      type: "keyUp",
+      key: mainDef.key,
+      code: mainDef.code,
+      windowsVirtualKeyCode: mainDef.keyCode,
+      modifiers
+    });
+
+    for (const mod of [...modParts].reverse()) {
+      const modDef = resolveKeyInput(mod);
+      await this.send("Input.dispatchKeyEvent", {
+        type: "keyUp",
+        key: modDef.key,
+        code: modDef.code,
+        windowsVirtualKeyCode: modDef.keyCode,
+        modifiers: 0
+      });
+    }
+  }
+
   private async resolveTarget(target: string): Promise<ResolvedElement> {
-    if (target.startsWith("@") || /^e\d+$/.test(target)) {
-      const refNode: SnapshotNode | undefined = this.lastSnapshot?.resolveRef(target);
+    const refCandidate = normalizeRefToken(target);
+    if (refCandidate) {
+      const refNode: SnapshotNode | undefined = this.lastSnapshot?.resolveRef(refCandidate);
       if (!refNode || refNode.backendDOMNodeId === undefined) {
         throw new Error(`Unknown snapshot ref "${target}". Run page.snapshot() first.`);
       }
@@ -753,12 +1065,11 @@ export class AgentiumPage {
       };
     }
 
-    const cssSelector = normalizeSelector(target);
     const evalRes = await this.send<{
       result?: { objectId?: string };
       exceptionDetails?: { text?: string };
     }>("Runtime.evaluate", {
-      expression: buildSelectorLookupExpression(target, cssSelector),
+      expression: buildSelectorLookupExpression(target),
       returnByValue: false
     });
 
@@ -837,7 +1148,61 @@ function prefixAxSubtree(nodes: readonly RawAxNode[], frameId: string): RawAxNod
   });
 }
 
-function normalizeSelector(target: string): string {
+function normalizeRefToken(target: string): string | undefined {
+  if (/^@e\d+$/.test(target)) return target;
+  if (/^e\d+$/.test(target)) return `@${target}`;
+  if (/^@\d+$/.test(target)) return `@e${target.slice(1)}`;
+  if (/^ref=e?\d+$/.test(target)) {
+    const raw = target.slice("ref=".length);
+    return raw.startsWith("e") ? `@${raw}` : `@e${raw}`;
+  }
+  return undefined;
+}
+
+const KEY_MAP: Record<string, { key: string; code: string; keyCode: number; text?: string }> = {
+  Enter: { key: "Enter", code: "Enter", keyCode: 13, text: "\r" },
+  Tab: { key: "Tab", code: "Tab", keyCode: 9 },
+  Escape: { key: "Escape", code: "Escape", keyCode: 27 },
+  Backspace: { key: "Backspace", code: "Backspace", keyCode: 8 },
+  Delete: { key: "Delete", code: "Delete", keyCode: 46 },
+  Space: { key: " ", code: "Space", keyCode: 32, text: " " },
+  ArrowUp: { key: "ArrowUp", code: "ArrowUp", keyCode: 38 },
+  ArrowDown: { key: "ArrowDown", code: "ArrowDown", keyCode: 40 },
+  ArrowLeft: { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 },
+  ArrowRight: { key: "ArrowRight", code: "ArrowRight", keyCode: 39 },
+  Home: { key: "Home", code: "Home", keyCode: 36 },
+  End: { key: "End", code: "End", keyCode: 35 },
+  PageUp: { key: "PageUp", code: "PageUp", keyCode: 33 },
+  PageDown: { key: "PageDown", code: "PageDown", keyCode: 34 },
+  Control: { key: "Control", code: "ControlLeft", keyCode: 17 },
+  Meta: { key: "Meta", code: "MetaLeft", keyCode: 91 },
+  Alt: { key: "Alt", code: "AltLeft", keyCode: 18 },
+  Shift: { key: "Shift", code: "ShiftLeft", keyCode: 16 }
+};
+
+function resolveKeyInput(keyName: string): { key: string; code: string; keyCode: number; text?: string } {
+  const known = KEY_MAP[keyName];
+  if (known) {
+    return known;
+  }
+  if (keyName.length === 1) {
+    const upper = keyName.toUpperCase();
+    const keyCode = upper.charCodeAt(0);
+    const code = /[A-Z]/.test(upper) ? `Key${upper}` : /\d/.test(upper) ? `Digit${upper}` : keyName;
+    return { key: keyName, code, keyCode, text: keyName };
+  }
+  return { key: keyName, code: keyName, keyCode: 0 };
+}
+
+function splitNthSuffix(rawTarget: string): { selector: string; nth: number | undefined } {
+  const match = rawTarget.match(/^(.*?)\s*>>\s*nth=(-?\d+)\s*$/);
+  if (!match) {
+    return { selector: rawTarget, nth: undefined };
+  }
+  return { selector: match[1]!.trim(), nth: Number.parseInt(match[2]!, 10) };
+}
+
+function normalizeCssSelector(target: string): string {
   if (target.startsWith("loc=css:")) {
     return target.slice("loc=css:".length);
   }
@@ -847,25 +1212,119 @@ function normalizeSelector(target: string): string {
   return target;
 }
 
-function buildSelectorLookupExpression(rawTarget: string, cssSelector: string): string {
-  if (rawTarget.startsWith("text=")) {
-    const query = rawTarget.slice("text=".length).replace(/^"|"$/g, "");
-    return `(() => {
-      const q = ${JSON.stringify(query)};
-      const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_ELEMENT);
+function buildSelectorLookupExpression(rawTarget: string): string {
+  const { selector, nth } = splitNthSuffix(rawTarget);
+  const pickIndex = nth ?? 0;
+
+  const pickHelper = `
+    function pickMatch(list, nthIdx) {
+      if (!list || list.length === 0) return null;
+      if (nthIdx < 0) return list[list.length + nthIdx] || null;
+      return list[nthIdx] || null;
+    }
+    function queryAllDeep(root, sel) {
+      const out = [];
+      try { out.push(...root.querySelectorAll(sel)); } catch (_) {}
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
       let node;
       while ((node = walker.nextNode())) {
-        const text = (node.textContent || "").trim();
-        if (text === q || (text.includes(q) && node.children.length === 0)) return node;
+        if (node.shadowRoot) {
+          out.push(...queryAllDeep(node.shadowRoot, sel));
+        }
       }
-      return null;
+      return out;
+    }
+  `;
+
+  if (selector.startsWith("text=")) {
+    const rawQuery = selector.slice("text=".length);
+    const exact = rawQuery.startsWith('"') && rawQuery.endsWith('"');
+    const query = exact ? rawQuery.slice(1, -1) : rawQuery;
+    return `(() => {
+      ${pickHelper}
+      const q = ${JSON.stringify(query)};
+      const exact = ${JSON.stringify(exact)};
+      const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_ELEMENT);
+      const matches = [];
+      let node;
+      while ((node = walker.nextNode())) {
+        const text = (node.textContent || "").trim().replace(/\\s+/g, " ");
+        if (exact ? text === q : (text.toLowerCase().includes(q.toLowerCase()) && node.children.length === 0)) {
+          matches.push(node);
+        }
+      }
+      return pickMatch(matches, ${pickIndex});
     })()`;
   }
 
-  if (rawTarget.startsWith("xpath=")) {
-    const xp = rawTarget.slice("xpath=".length);
-    return `document.evaluate(${JSON.stringify(xp)}, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue`;
+  if (selector.startsWith("loc=href:")) {
+    const hrefQuery = selector.slice("loc=href:".length);
+    return `(() => {
+      ${pickHelper}
+      const q = ${JSON.stringify(hrefQuery)};
+      const candidates = queryAllDeep(document, "[href]");
+      const matches = candidates.filter((el) => {
+        const raw = el.getAttribute("href") || "";
+        return raw === q || (el.href || "").includes(q) || raw.includes(q);
+      });
+      return pickMatch(matches, ${pickIndex});
+    })()`;
   }
 
-  return `document.querySelector(${JSON.stringify(cssSelector)})`;
+  if (selector.startsWith("loc=role:")) {
+    const rest = selector.slice("loc=role:".length).trim();
+    const roleMatch = rest.match(/^([a-zA-Z0-9_-]+)(?:\[name(\*)?=['"]([^'"]*)['"]\])?$/);
+    const role = (roleMatch?.[1] ?? rest).toLowerCase();
+    const isSubstr = Boolean(roleMatch?.[2]);
+    const nameQuery = roleMatch?.[3];
+    return `(() => {
+      ${pickHelper}
+      const targetRole = ${JSON.stringify(role)};
+      const nameQuery = ${JSON.stringify(nameQuery ?? null)};
+      const isSubstr = ${JSON.stringify(isSubstr)};
+      const roleSelectorMap = {
+        button: "button, [role='button'], input[type='button'], input[type='submit'], input[type='reset']",
+        link: "a[href], [role='link']",
+        textbox: "input:not([type]), input[type='text'], input[type='email'], input[type='password'], input[type='search'], input[type='url'], textarea, [role='textbox']",
+        combobox: "select, [role='combobox']",
+        checkbox: "input[type='checkbox'], [role='checkbox']",
+        radio: "input[type='radio'], [role='radio']"
+      };
+      const sel = roleSelectorMap[targetRole] || ("[role='" + targetRole + "']");
+      const candidates = queryAllDeep(document, sel);
+      const getAccName = (el) => {
+        const aria = el.getAttribute("aria-label");
+        if (aria) return aria.trim();
+        if (el.id) {
+          const lbl = document.querySelector("label[for='" + CSS.escape(el.id) + "']");
+          if (lbl) return (lbl.textContent || "").trim();
+        }
+        return (el.getAttribute("placeholder") || el.value || el.textContent || "").trim().replace(/\\s+/g, " ");
+      };
+      const matches = nameQuery === null
+        ? candidates
+        : candidates.filter((el) => {
+            const acc = getAccName(el);
+            return isSubstr ? acc.includes(nameQuery) : acc === nameQuery;
+          });
+      return pickMatch(matches, ${pickIndex});
+    })()`;
+  }
+
+  if (selector.startsWith("xpath=")) {
+    const xp = selector.slice("xpath=".length);
+    return `(() => {
+      ${pickHelper}
+      const res = document.evaluate(${JSON.stringify(xp)}, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+      const matches = [];
+      for (let i = 0; i < res.snapshotLength; i++) matches.push(res.snapshotItem(i));
+      return pickMatch(matches, ${pickIndex});
+    })()`;
+  }
+
+  const cssSelector = normalizeCssSelector(selector);
+  return `(() => {
+    ${pickHelper}
+    return pickMatch(queryAllDeep(document, ${JSON.stringify(cssSelector)}), ${pickIndex});
+  })()`;
 }

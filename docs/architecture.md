@@ -122,7 +122,7 @@ Human intervention is expensive and should never fire on ordinary popups or perm
     - `captcha` (reCAPTCHA, hCaptcha, Cloudflare Turnstile, Arkose)
     - `2fa` (TOTP, SMS OTP, WebAuthn/Passkey, hardware key)
     - `manual_login` (SSO/QR gate when no credential seed exists)
-- **Async Suspend & Remote Takeover (`TakeoverCoordinator`)**:
+- **Async Suspend & Remote Takeover (`TakeoverCoordinator` + `TakeoverServer`)**:
   - Transitions task lease state: `running` -> `awaiting_human` -> `resumed` | `expired` | `cancelled`.
-  - Emits a structured `TakeoverTicket` containing `ticketId`, `taskId`, `browserContextId`, `targetId`, `gateType`, `detectedSignals`, and `takeoverEndpoint` (CDP screencast / remote viewer URL).
-  - Keeps the isolated `BrowserContext` alive while suspended, allowing an external operator or UI to complete the challenge and invoke `resolveTicket()` so the agent continues from the authenticated state.
+  - Emits a structured `TakeoverTicket` containing `ticketId`, `taskId`, `browserContextId`, `targetId`, `gateType`, `detectedSignals`, and `takeoverEndpoint` (`http://<host>:<port>/takeover/<ticketId>`).
+  - `TakeoverServer` streams live `Page.startScreencast` frames over an embedded RFC 6455 WebSocket to a dark-mode operator console and forwards live mouse, wheel, keyboard, and OTP text commands via CDP `Input.*`, keeping the isolated `BrowserContext` alive until resolved (`waitForResolution`) or switched to local headful mode (`agentium daemon headful`).

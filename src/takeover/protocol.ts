@@ -135,6 +135,7 @@ export function assessHumanChallenge(signals: PageObservationSignals): Challenge
  */
 export class TakeoverCoordinator {
   private readonly tickets = new Map<string, TakeoverTicket>();
+  private readonly waiters = new Map<string, Set<(ticket: TakeoverTicket) => void>>();
 
   suspendForTakeover(input: CreateTicketInput): TakeoverTicket {
     if (!input.assessment.requiresTakeover || !input.assessment.gateType) {
@@ -168,6 +169,10 @@ export class TakeoverCoordinator {
     return this.tickets.get(ticketId);
   }
 
+  listTickets(): TakeoverTicket[] {
+    return [...this.tickets.values()];
+  }
+
   resumeTicket(ticketId: string, resolutionNote?: string, nowMs = Date.now()): TakeoverTicket {
     const ticket = this.requireTicket(ticketId);
     if (ticket.status !== "awaiting_human") {
@@ -175,6 +180,7 @@ export class TakeoverCoordinator {
     }
     if (nowMs > Date.parse(ticket.expiresAt)) {
       ticket.status = "expired";
+      this.notifyWaiters(ticket);
       throw new Error(`Ticket ${ticketId} expired before human takeover completed.`);
     }
 
@@ -183,6 +189,7 @@ export class TakeoverCoordinator {
     if (resolutionNote !== undefined) {
       ticket.resolutionNote = resolutionNote;
     }
+    this.notifyWaiters(ticket);
     return ticket;
   }
 
@@ -197,7 +204,56 @@ export class TakeoverCoordinator {
     if (reason !== undefined) {
       ticket.resolutionNote = reason;
     }
+    this.notifyWaiters(ticket);
     return ticket;
+  }
+
+  /**
+   * Wait until a takeover ticket leaves `awaiting_human` (resumed, cancelled, or expired).
+   */
+  waitForResolution(ticketId: string, timeoutMs?: number): Promise<TakeoverTicket> {
+    const ticket = this.requireTicket(ticketId);
+    if (ticket.status !== "awaiting_human") {
+      return Promise.resolve(ticket);
+    }
+
+    const remainingMs = Math.max(1, Date.parse(ticket.expiresAt) - Date.now());
+    const effectiveTimeout = timeoutMs !== undefined ? Math.min(timeoutMs, remainingMs) : remainingMs;
+
+    return new Promise<TakeoverTicket>((resolve, reject) => {
+      let set = this.waiters.get(ticketId);
+      if (!set) {
+        set = new Set();
+        this.waiters.set(ticketId, set);
+      }
+
+      const timer = setTimeout(() => {
+        set?.delete(onDone);
+        if (ticket.status === "awaiting_human" && Date.now() >= Date.parse(ticket.expiresAt)) {
+          ticket.status = "expired";
+        }
+        reject(new Error(`Timed out waiting for takeover ticket ${ticketId} (status=${ticket.status})`));
+      }, effectiveTimeout);
+
+      const onDone = (resolved: TakeoverTicket) => {
+        clearTimeout(timer);
+        set?.delete(onDone);
+        resolve(resolved);
+      };
+
+      set.add(onDone);
+    });
+  }
+
+  private notifyWaiters(ticket: TakeoverTicket): void {
+    const set = this.waiters.get(ticket.ticketId);
+    if (!set) {
+      return;
+    }
+    for (const cb of [...set]) {
+      cb(ticket);
+    }
+    this.waiters.delete(ticket.ticketId);
   }
 
   private requireTicket(ticketId: string): TakeoverTicket {

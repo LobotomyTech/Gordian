@@ -121,6 +121,7 @@ export async function readMacOsKeychainSecret(
   timeoutMs = 15_000
 ): Promise<string> {
   let lastReason = "No matching Keychain item found";
+  let timeoutReason: string | undefined;
 
   for (const candidate of candidates) {
     const args = ["find-generic-password", "-s", candidate.service];
@@ -142,14 +143,15 @@ export async function readMacOsKeychainSecret(
       const code = (err as { code?: string | number; killed?: boolean })?.code;
       const killed = (err as { killed?: boolean })?.killed;
       if (killed || code === "ETIMEDOUT") {
-        lastReason = `Timed out waiting for macOS Keychain authorization on "${candidate.service}". Click "Always Allow" in the Keychain dialog or run interactively.`;
+        timeoutReason = `Timed out waiting for macOS Keychain authorization on "${candidate.service}". Click "Always Allow" in the Keychain dialog or pass AGENTIUM_SAFE_STORAGE_PASSWORD.`;
+        lastReason = timeoutReason;
       } else {
         lastReason = `Unable to read macOS Keychain item "${candidate.service}" (grant Keychain access or check item existence).`;
       }
     }
   }
 
-  throw new Error(lastReason);
+  throw new Error(timeoutReason ?? lastReason);
 }
 
 /**
@@ -170,7 +172,7 @@ export async function readDecryptedCookiesFromProfile(options: {
   }
 
   const platform = options.platform ?? process.platform;
-  let secret = options.safeStoragePassword;
+  let secret = options.safeStoragePassword ?? process.env.AGENTIUM_SAFE_STORAGE_PASSWORD;
   if (secret === undefined) {
     if (platform !== "darwin") {
       throw new Error(
@@ -251,7 +253,8 @@ export async function readDecryptedCookiesFromProfile(options: {
 
 /**
  * Inject cookies into an active page session (`Network.setCookies`) or an isolated
- * `BrowserContext` (`Storage.setCookies`).
+ * `BrowserContext` (`Storage.setCookies`). Falls back to per-cookie injection if a
+ * bulk batch contains an individually rejected cookie (e.g. strict `__Host-` rule).
  */
 export async function injectCookiesViaCdp(
   cdp: CdpClient,
@@ -262,31 +265,55 @@ export async function injectCookiesViaCdp(
     return 0;
   }
 
-  const normalized = cookies.map((c) => {
-    const param: Record<string, unknown> = {
-      name: c.name,
-      value: c.value,
-      domain: c.domain,
-      path: c.path ?? "/"
-    };
-    if (c.secure !== undefined) param.secure = c.secure;
-    if (c.httpOnly !== undefined) param.httpOnly = c.httpOnly;
-    if (c.sameSite !== undefined) param.sameSite = c.sameSite;
-    if (c.expires !== undefined) param.expires = c.expires;
-    return param;
-  });
+  const normalized = cookies
+    .filter((c) => c.name.length > 0 && c.domain.length > 0)
+    .map((c) => {
+      const param: Record<string, unknown> = {
+        name: c.name,
+        value: c.value,
+        domain: c.domain,
+        path: c.path ?? "/"
+      };
+      if (c.secure !== undefined) param.secure = c.secure;
+      if (c.httpOnly !== undefined) param.httpOnly = c.httpOnly;
+      if (c.sameSite !== undefined) param.sameSite = c.sameSite;
+      if (c.expires !== undefined && Number.isFinite(c.expires) && c.expires > 0) {
+        param.expires = c.expires;
+      }
+      return param;
+    });
 
-  if (options.sessionId !== undefined) {
-    await cdp.send("Network.setCookies", { cookies: normalized }, options.sessionId);
+  if (normalized.length === 0) {
+    return 0;
+  }
+
+  const sendBatch = async (batch: Record<string, unknown>[]): Promise<void> => {
+    if (options.sessionId !== undefined) {
+      await cdp.send("Network.setCookies", { cookies: batch }, options.sessionId);
+      return;
+    }
+    const params: Record<string, unknown> = { cookies: batch };
+    if (options.browserContextId !== undefined) {
+      params.browserContextId = options.browserContextId;
+    }
+    await cdp.send("Storage.setCookies", params);
+  };
+
+  try {
+    await sendBatch(normalized);
     return normalized.length;
+  } catch {
+    let injected = 0;
+    for (const item of normalized) {
+      try {
+        await sendBatch([item]);
+        injected += 1;
+      } catch {
+        // Skip individually rejected cookie without failing the whole profile seed.
+      }
+    }
+    return injected;
   }
-
-  const params: Record<string, unknown> = { cookies: normalized };
-  if (options.browserContextId !== undefined) {
-    params.browserContextId = options.browserContextId;
-  }
-  await cdp.send("Storage.setCookies", params);
-  return normalized.length;
 }
 
 /**

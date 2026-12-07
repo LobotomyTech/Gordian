@@ -138,4 +138,27 @@ describe("macOS Chromium cookie decryption & CDP injection", () => {
     assert.equal(calls[1]?.method, "Storage.setCookies");
     assert.equal(calls[1]?.params?.browserContextId, "ctx_1");
   });
+
+  it("falls back to per-cookie injection when bulk Storage.setCookies hits an invalid cookie", async () => {
+    const mockCdp: CdpClient = {
+      async send<T>(_method: string, params?: Record<string, unknown>): Promise<T> {
+        const list = (params?.cookies ?? []) as Array<{ name: string }>;
+        if (list.some((c) => c.name === "bad_cookie")) {
+          throw new Error("Invalid cookie");
+        }
+        return {} as T;
+      }
+    };
+
+    const count = await injectCookiesViaCdp(
+      mockCdp,
+      [
+        { name: "good_1", value: "v1", domain: "example.com", path: "/" },
+        { name: "bad_cookie", value: "v2", domain: "example.com", path: "/" },
+        { name: "good_2", value: "v3", domain: "example.com", path: "/" }
+      ],
+      { browserContextId: "ctx_1" }
+    );
+    assert.equal(count, 2);
+  });
 });

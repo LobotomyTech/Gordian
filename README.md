@@ -75,24 +75,35 @@ npm run typecheck
 npm test
 
 # Start persistent daemon & drive pages via CLI
-node dist/src/cli.js daemon start --extension /path/to/unpacked-ext
-node dist/src/cli.js open https://example.com
-node dist/src/cli.js snapshot
-node dist/src/cli.js ext open <extensionId> popup.html
-node dist/src/cli.js daemon stop
+agentium daemon start --extension /path/to/unpacked-ext
+agentium open https://example.com
+agentium snapshot
+agentium fill @e4 "user@example.com"
+agentium upload @e8 /abs/path/to/file.pdf
+agentium click @e10
+
+# Multi-step Node scripting (EGO-parity `taskSpace()` runner)
+agentium run -e '
+const task = await taskSpace("inspect");
+const page = await task.newPage("https://example.com");
+console.log((await page.snapshot()).formatText());
+'
+
+# Human takeover for 2FA / CAPTCHA (live Web UI screencast OR local headful Chrome)
+agentium handoff --wait --port 43110
+agentium daemon headful
+agentium daemon headless
+agentium daemon stop
 
 # Discover local Chrome / EGO Lite profiles and decrypt macOS cookies on import
-node dist/src/cli.js profile discover
-node dist/src/cli.js profile import --from ego --name work-ego --decrypt-cookies
+agentium profile discover
+agentium profile import --from ego --name work-ego --decrypt-cookies
 ```
 
 ## Status
 
-**v0.2 implemented and verified end-to-end against local Google Chrome** (`npm test`: 7 suites / 15 tests passing), adding:
-- macOS Safe Storage Keychain cookie decryption (`PBKDF2-SHA1` + `AES-128-CBC` + Chrome 130+ host-hash prefix support) and CDP `Network.setCookies` / `Storage.setCookies` injection (never logging secrets or plaintext cookie values).
-- `Citro Labs/ego lite` discovery, extension inventory scanning, and actionable `EPERM`/`EACCES` Full Disk Access guidance.
-- Unpacked extension loading via CDP `Extensions.loadUnpacked` (with `enableInIncognito: true`), `TaskSession.openExtensionPage(id, pagePath)` for `chrome-extension://` `@ref` automation, and content script interaction.
-- Stale `DevToolsActivePort` cleanup across consecutive daemon restarts on the same `userDataDir`.
-
-### Roadmap: Remote Takeover & Live Viewport Streaming
-- Expose `Page.startScreencast` / WebSocket frame relay on `TakeoverTicket.takeoverEndpoint` so operators can view and interact with suspended `awaiting_human` BrowserContexts from web/mobile UIs (or noVNC when running headful containers).
+**v0.3 implemented and verified end-to-end against local Google Chrome** (`npm test`: 7 suites / 19 tests passing), adding:
+- **Live Visual Takeover Console (`TakeoverServer`)**: Embedded zero-dep HTTP + WebSocket server streaming live CDP `Page.startScreencast` frames to `/takeover/<ticketId>`, relaying live mouse/wheel/keyboard/OTP text back into the suspended isolated `BrowserContext`, plus `agentium handoff --wait` and `agentium daemon headful|headless` switching.
+- **EGO-Parity CLI & Node Script Runner**: `agentium run -e` / `agentium run <script.mjs>` with injected `taskSpace()`, multi-task/multi-tab CLI (`--task`, `tab`, `task`), `select`, `upload`, `hover`, `press`, `scroll`, `wait`, `back`, `reload`, `text`, `dialog`, rich selectors (`loc=role:`, `loc=href:`, `ref=`, `>> nth=`, shadow DOM), and macOS editing key chords (`ControlOrMeta+a/c/v/x/z`).
+- **macOS Safe Storage & Resilient Profile Seeding**: Keychain cookie decryption (`PBKDF2-SHA1` + `AES-128-CBC` + Chrome 130+ host-hash prefix support), per-cookie fallback injection via `Storage.setCookies` / `Network.setCookies`, and automatic profile cookie seeding into CLI/task isolated contexts.
+- **`Citro Labs/ego lite` Discovery & Unpacked Extensions**: Profile & extension inventory scanning with `EPERM`/`EACCES` Full Disk Access guidance, CDP `Extensions.loadUnpacked` (`enableInIncognito: true`), `TaskSession.openExtensionPage(id, pagePath)`, and stale `DevToolsActivePort` cleanup.

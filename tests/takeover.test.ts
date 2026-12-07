@@ -80,4 +80,29 @@ describe("stealth & targeted takeover protocol", () => {
     assert.equal(sent[1]?.method, "Emulation.setUserAgentOverride");
     assert.equal(sent[1]?.params?.acceptLanguage, "zh-CN,zh,en");
   });
+
+  it("resolves waitForResolution when human resumes via TakeoverCoordinator", async () => {
+    const coordinator = new TakeoverCoordinator();
+    const ticket = coordinator.suspendForTakeover({
+      taskId: "task-wait",
+      browserContextId: "ctx_wait",
+      targetId: "tgt_wait",
+      assessment: {
+        requiresTakeover: true,
+        gateType: "two_factor",
+        matchedSignals: ["totp"],
+        reason: "Enter 2FA code"
+      },
+      remoteBaseUrl: "http://127.0.0.1:43110"
+    });
+
+    const waitPromise = coordinator.waitForResolution(ticket.ticketId, 3000);
+    setTimeout(() => {
+      coordinator.resumeTicket(ticket.ticketId, "2FA entered");
+    }, 20);
+
+    const resolved = await waitPromise;
+    assert.equal(resolved.status, "resumed");
+    assert.equal(resolved.resolutionNote, "2FA entered");
+  });
 });

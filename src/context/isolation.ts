@@ -1,6 +1,7 @@
 import { mkdir } from "node:fs/promises";
 import type { CdpClient } from "../daemon/types.js";
 import type { PermissionMatrixConfig } from "../permissions/policy.js";
+import { injectCookiesViaCdp } from "./cookie-import.js";
 
 export interface SeedCookie {
   name: string;
@@ -109,9 +110,8 @@ export class ContextIsolationManager {
     );
 
     if (template && template.cookies.length > 0) {
-      await this.cdp.send("Storage.setCookies", {
-        browserContextId: created.browserContextId,
-        cookies: template.cookies.map((c) => ({ ...c }))
+      await injectCookiesViaCdp(this.cdp, template.cookies, {
+        browserContextId: created.browserContextId
       });
     }
 

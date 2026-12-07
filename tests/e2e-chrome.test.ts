@@ -11,6 +11,7 @@ import {
   findInstalledChromeExecutable,
   resolveChromeLaunchPlan
 } from "../src/index.js";
+import { runCli } from "../src/cli.js";
 
 const plan = resolveChromeLaunchPlan({ userDataDir: os.tmpdir() });
 const chromeExecutable = findInstalledChromeExecutable(plan.executableCandidates);
@@ -467,4 +468,174 @@ describe("real Chrome E2E & performance benchmark", { skip: !chromeExecutable },
       await extRuntime.close();
     }
   });
+
+  it("serves live TakeoverServer Web UI + WebSocket screencast and relays clicks to resolve 2FA/CAPTCHA", async () => {
+    const tkoRuntime = new AgentiumRuntime({
+      daemon: {
+        stateDir: path.join(tmpDir, "tko-state"),
+        headless: true
+      },
+      enableTakeoverServer: true,
+      takeoverServerPort: 0
+    });
+
+    try {
+      await tkoRuntime.start();
+      const baseTakeover = tkoRuntime.getTakeoverServer()!.baseUrl;
+      const task = await tkoRuntime.createTask({ taskId: "tko-live" });
+      const page = await task.newPage(`${baseUrl}/captcha`);
+
+      const assessment = await task.inspectChallenge(page);
+      assert.equal(assessment.requiresTakeover, true);
+      const ticket = await task.handOff(page, assessment);
+      assert.ok(ticket.takeoverEndpoint.startsWith(baseTakeover));
+
+      const pageHtml = await (await fetch(ticket.takeoverEndpoint)).text();
+      assert.match(pageHtml, /AGENTIUM \/\/ TAKEOVER/);
+      assert.match(pageHtml, /Mark Resolved/);
+
+      const pngResp = await fetch(`${baseTakeover}/api/tickets/${ticket.ticketId}/screenshot`);
+      assert.equal(pngResp.status, 200);
+      const pngBytes = Buffer.from(await pngResp.arrayBuffer());
+      assert.equal(pngBytes.subarray(0, 4).toString("hex"), "89504e47");
+
+      // Connect over WebSocket and verify live screencast frame arrives.
+      const wsUrl = `${baseTakeover.replace(/^http/, "ws")}/ws/takeover/${ticket.ticketId}`;
+      const frameMsg = await new Promise<{ type: string; data: string }>((resolve, reject) => {
+        const ws = new WebSocket(wsUrl);
+        const timer = setTimeout(() => {
+          ws.close();
+          reject(new Error("Timed out waiting for live takeover screencast frame"));
+        }, 5000);
+        ws.addEventListener("message", (ev) => {
+          const parsed = JSON.parse(String(ev.data)) as { type: string; data: string };
+          if (parsed.type === "frame" && parsed.data) {
+            clearTimeout(timer);
+            ws.close();
+            resolve(parsed);
+          }
+        });
+        ws.addEventListener("error", () => {
+          clearTimeout(timer);
+          reject(new Error("Takeover WebSocket connection failed"));
+        });
+      });
+      assert.equal(frameMsg.type, "frame");
+      assert.ok(frameMsg.data.length > 100);
+
+      // Resolve via HTTP POST and ensure waitForTakeover unblocks cleanly.
+      const waitPromise = task.waitForTakeover(ticket.ticketId, 5000);
+      const resolveResp = await fetch(`${baseTakeover}/api/tickets/${ticket.ticketId}/resolve`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ note: "Human solved via live console" })
+      });
+      assert.equal(resolveResp.status, 200);
+      const resolved = await waitPromise;
+      assert.equal(resolved.status, "resumed");
+      assert.equal(resolved.resolutionNote, "Human solved via live console");
+
+      // Verify EGO-parity selectors (`loc=role:`, `ref=`, `>> nth=`) & keyboard chords on normal page.
+      await page.goto(baseUrl);
+      await page.snapshot();
+      await page.fill("loc=role:textbox[name='Full Name']", "OldName");
+      await page.press("ControlOrMeta+a", "loc=role:textbox[name='Full Name']");
+      await page.keyboard.paste("Bob");
+      await page.selectOption("loc=role:combobox[name='Role']", "admin");
+      await page.click("loc=role:button[name*='Submit'] >> nth=0");
+      assert.equal(
+        await page.evaluate(() => document.getElementById("form-status")?.textContent),
+        "Bob:admin"
+      );
+
+      await task.finish();
+    } finally {
+      await tkoRuntime.close();
+    }
+  });
+
+  it("supports end-to-end CLI workflow: profile cookie seeding, multi-task isolation, upload, tabs, and `run -e`", async () => {
+    const cliStateDir = path.join(tmpDir, "cli-e2e-state");
+    const cliProfileDir = path.join(cliStateDir, "profiles", "cli-test");
+    await mkdir(cliProfileDir, { recursive: true });
+    const domain = new URL(baseUrl).hostname;
+    await writeFile(
+      path.join(cliProfileDir, "agentium-cookies.json"),
+      JSON.stringify([{ name: "cli_session", value: "p8_seeded_ok", domain, path: "/" }]),
+      { encoding: "utf8", mode: 0o600 }
+    );
+
+    const cliUpload = path.join(tmpDir, "cli-upload.txt");
+    await writeFile(cliUpload, "cli-upload-data", "utf8");
+
+    try {
+      assert.equal(
+        await runCli(["daemon", "start", "--profile", "cli-test", "--state-dir", cliStateDir]),
+        0
+      );
+      // Task A inherits seeded profile cookies automatically
+      assert.equal(
+        await runCli(["open", `${baseUrl}/cookie-check`, "--task", "alpha", "--state-dir", cliStateDir]),
+        0
+      );
+      const alphaText = await runCliCapture(["text", "--task", "alpha", "--state-dir", cliStateDir]);
+      assert.match(alphaText, /cli_session=p8_seeded_ok/);
+
+      // Task B with --isolated starts clean without Task A's seeded cookies
+      assert.equal(
+        await runCli([
+          "open",
+          `${baseUrl}/cookie-check`,
+          "--task",
+          "beta",
+          "--isolated",
+          "--state-dir",
+          cliStateDir
+        ]),
+        0
+      );
+      const betaText = await runCliCapture(["text", "--task", "beta", "--state-dir", cliStateDir]);
+      assert.doesNotMatch(betaText, /cli_session=p8_seeded_ok/);
+
+      // Fill shifts AX tree nodes, yet persisted snapshot refs keep @e15 pointing at the file input!
+      assert.equal(await runCli(["open", baseUrl, "--task", "alpha", "--state-dir", cliStateDir]), 0);
+      assert.equal(
+        await runCli(["fill", "@e4", "CliUser", "--task", "alpha", "--state-dir", cliStateDir]),
+        0
+      );
+      assert.equal(
+        await runCli(["upload", "@e15", cliUpload, "--task", "alpha", "--state-dir", cliStateDir]),
+        0
+      );
+      const fileText = await runCliCapture(["text", "#file-status", "--task", "alpha", "--state-dir", cliStateDir]);
+      assert.equal(fileText.trim(), "cli-upload.txt");
+
+      assert.equal(
+        await runCli([
+          "run",
+          "-e",
+          `const t = await taskSpace("script-task"); const p = await t.newPage(${JSON.stringify(baseUrl)}); console.log(await p.title());`,
+          "--state-dir",
+          cliStateDir
+        ]),
+        0
+      );
+    } finally {
+      await runCli(["daemon", "stop", "--state-dir", cliStateDir]).catch(() => undefined);
+    }
+  });
 });
+
+async function runCliCapture(argv: readonly string[]): Promise<string> {
+  const chunks: string[] = [];
+  const origLog = console.log;
+  console.log = (...args: unknown[]) => {
+    chunks.push(args.map((a) => String(a)).join(" "));
+  };
+  try {
+    await runCli(argv);
+  } finally {
+    console.log = origLog;
+  }
+  return chunks.join("\n");
+}
