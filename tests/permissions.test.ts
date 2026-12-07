@@ -37,6 +37,10 @@ describe("daemon baseline & permission policy", () => {
     assert.ok(plan.args.includes("--disable-blink-features=AutomationControlled"));
     assert.equal(
       buildChromiumLaunchArgs({ userDataDir: "/tmp/a" }).includes("--headless=new"),
+      false
+    );
+    assert.equal(
+      buildChromiumLaunchArgs({ userDataDir: "/tmp/a", headless: true }).includes("--headless=new"),
       true
     );
   });

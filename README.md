@@ -74,8 +74,10 @@ npm install
 npm run typecheck
 npm test
 
-# Start persistent daemon & drive pages via CLI
+# Start persistent daemon (default: headful in background without stealing focus; pass --headless for headless)
 agentium daemon start --extension /path/to/unpacked-ext
+agentium daemon start --headless
+agentium daemon restart
 agentium open https://example.com
 agentium snapshot
 agentium fill @e4 "user@example.com"
@@ -89,10 +91,11 @@ const page = await task.newPage("https://example.com");
 console.log((await page.snapshot()).formatText());
 '
 
-# Human takeover for 2FA / CAPTCHA (live Web UI screencast OR local headful Chrome)
+# Human takeover for 2FA / CAPTCHA (live Web UI screencast OR explicit foreground headful Chrome)
 agentium handoff --wait --port 43110
-agentium daemon headful
+agentium handoff --headful
 agentium daemon headless
+agentium daemon headful
 agentium daemon stop
 
 # Discover local Chrome / EGO Lite profiles and decrypt macOS cookies on import
@@ -102,7 +105,8 @@ agentium profile import --from ego --name work-ego --decrypt-cookies
 
 ## Status
 
-**v0.3 implemented and verified end-to-end against local Google Chrome** (`npm test`: 7 suites / 19 tests passing), adding:
+**v0.3 implemented and verified end-to-end against local Google Chrome** (`npm test`: 7 suites / 20 tests passing), adding:
+- **Default Headful Non-Focus-Stealing Runtime + Explicit `--headless`**: Launches headful Chrome in the background on macOS via `open -g -n` and creates/drives targets with `Target.createTarget({ background: true })` (never calling `Page.bringToFront` or stealing foreground focus during normal automation; `agentium daemon start --headless` opts into `--headless=new`, and `agentium daemon restart` cleanly restarts the daemon).
 - **Live Visual Takeover Console (`TakeoverServer`)**: Embedded zero-dep HTTP + WebSocket server streaming live CDP `Page.startScreencast` frames to `/takeover/<ticketId>`, relaying live mouse/wheel/keyboard/OTP text back into the suspended isolated `BrowserContext`, plus `agentium handoff --wait` and `agentium daemon headful|headless` switching.
 - **EGO-Parity CLI & Node Script Runner**: `agentium run -e` / `agentium run <script.mjs>` with injected `taskSpace()`, multi-task/multi-tab CLI (`--task`, `tab`, `task`), `select`, `upload`, `hover`, `press`, `scroll`, `wait`, `back`, `reload`, `text`, `dialog`, rich selectors (`loc=role:`, `loc=href:`, `ref=`, `>> nth=`, shadow DOM), and macOS editing key chords (`ControlOrMeta+a/c/v/x/z`).
 - **macOS Safe Storage & Resilient Profile Seeding**: Keychain cookie decryption (`PBKDF2-SHA1` + `AES-128-CBC` + Chrome 130+ host-hash prefix support), per-cookie fallback injection via `Storage.setCookies` / `Network.setCookies`, and automatic profile cookie seeding into CLI/task isolated contexts.

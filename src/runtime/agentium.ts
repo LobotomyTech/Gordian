@@ -99,7 +99,8 @@ export class TaskSession {
   async newPage(initialUrl?: string): Promise<AgentiumPage> {
     const created = await this.cdp.send<{ targetId: string }>("Target.createTarget", {
       url: "about:blank",
-      browserContextId: this.lease.browserContextId
+      browserContextId: this.lease.browserContextId,
+      background: true
     });
 
     const attached = await this.cdp.send<{ sessionId: string }>("Target.attachToTarget", {
@@ -152,8 +153,10 @@ export class TaskSession {
     pagePath = "popup.html"
   ): Promise<AgentiumPage> {
     const url = buildExtensionPageUrl(extensionId, pagePath);
-    const created = await this.cdp.send<{ targetId: string }>("Target.createTarget", { url });
-    await this.cdp.send("Target.activateTarget", { targetId: created.targetId });
+    const created = await this.cdp.send<{ targetId: string }>("Target.createTarget", {
+      url,
+      background: true
+    });
     const attached = await this.cdp.send<{ sessionId: string }>("Target.attachToTarget", {
       targetId: created.targetId,
       flatten: true

@@ -1,12 +1,14 @@
+import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import type { WebSocketCdpClient } from "./cdp/client.js";
 import { injectCookiesViaCdp } from "./context/cookie-import.js";
 import type { SeedCookie } from "./context/isolation.js";
-import type { AgentiumDaemon } from "./daemon/daemon.js";
+import { extractMacOsAppBundle, type AgentiumDaemon } from "./daemon/daemon.js";
 import { PermissionPolicyEngine } from "./permissions/policy.js";
 import { AgentiumPage, type PersistedRefEntry } from "./runtime/page.js";
 import { AgentiumRuntime, type CreateTaskOptions, type TaskSession } from "./runtime/agentium.js";
@@ -259,7 +261,8 @@ export async function attachCliPage(options: {
 
   const target = await options.cdp.send<{ targetId: string }>("Target.createTarget", {
     url: "about:blank",
-    browserContextId
+    browserContextId,
+    background: true
   });
   const attached = await options.cdp.send<{ sessionId: string }>("Target.attachToTarget", {
     targetId: target.targetId,
@@ -323,6 +326,14 @@ export async function runCliHandoff(options: {
     });
     if (activeTab?.url && activeTab.url !== "about:blank") {
       await page.goto(activeTab.url);
+    }
+    // Explicit foreground takeover requested via `handoff --headful`.
+    await freshCdp.send("Target.activateTarget", { targetId: page.targetId }).catch(() => undefined);
+    if (process.platform === "darwin" && options.daemon.currentState?.executablePath) {
+      const bundle = extractMacOsAppBundle(options.daemon.currentState.executablePath);
+      if (bundle) {
+        await promisify(execFile)("open", ["-a", bundle]).catch(() => undefined);
+      }
     }
     console.log(
       JSON.stringify(

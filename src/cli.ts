@@ -31,7 +31,8 @@ function printUsage(): void {
   console.log(`Agentium CLI v0.3 - Agent-native Chromium runtime
 
 Usage:
-  agentium daemon start [--headful] [--profile <id>] [--extension <dir>]... [--load-profile-extensions] [--state-dir <dir>]
+  agentium daemon start [--headless] [--headful] [--profile <id>] [--extension <dir>]... [--load-profile-extensions] [--state-dir <dir>]
+  agentium daemon restart [--headless] [--headful] [--profile <id>] [--extension <dir>]... [--load-profile-extensions] [--state-dir <dir>]
   agentium daemon headful|headless [--state-dir <dir>]
   agentium daemon status|stop [--state-dir <dir>]
   agentium profile discover|list [--state-dir <dir>]
@@ -148,19 +149,50 @@ export async function runCli(argv: readonly string[]): Promise<number> {
   const [cmd, sub, ...rest] = parsed.positionals;
 
   if (cmd === "daemon") {
-    const profileId = getCliFlag(parsed, "--profile") ?? "default";
+    const profileFlag = getCliFlag(parsed, "--profile");
+    const explicitHeadless = hasCliFlag(parsed, "--headless");
+    const explicitHeadful = hasCliFlag(parsed, "--headful");
+    const requestedHeadless = explicitHeadless ? true : false;
+
+    const buildDaemonForStart = async (): Promise<AgentiumDaemon> => {
+      const probe = new AgentiumDaemon({ stateDir, detached: true });
+      const existing = await probe.tryAttachExisting();
+      const userDataDir = profileFlag
+        ? path.join(stateDir, "profiles", profileFlag)
+        : (existing?.userDataDir ?? path.join(stateDir, "profiles", "default"));
+      if (sub === "restart" && existing) {
+        await probe.stop();
+        await clearCliStore(stateDir);
+      } else if (existing) {
+        const probeClient = await probe.getClient().catch(() => undefined);
+        await probeClient?.close().catch(() => undefined);
+      }
+      const effectiveHeadless =
+        explicitHeadless || explicitHeadful
+          ? requestedHeadless
+          : (sub === "restart" && existing ? existing.headless : false);
+      return new AgentiumDaemon({
+        stateDir,
+        userDataDir,
+        headless: effectiveHeadless,
+        detached: true
+      });
+    };
+
     const daemon = new AgentiumDaemon({
       stateDir,
-      userDataDir: path.join(stateDir, "profiles", profileId),
-      headless: !hasCliFlag(parsed, "--headful"),
+      userDataDir: path.join(stateDir, "profiles", profileFlag ?? "default"),
+      headless: requestedHeadless,
       detached: true
     });
 
-    if (sub === "start") {
-      const state = hasCliFlag(parsed, "--headful")
-        ? await daemon.setHeadless(false)
-        : await daemon.start();
-      const cdp = await daemon.getClient();
+    if (sub === "start" || sub === "restart") {
+      const targetDaemon = await buildDaemonForStart();
+      const state =
+        sub === "start" && (explicitHeadless || explicitHeadful)
+          ? await targetDaemon.setHeadless(requestedHeadless)
+          : await targetDaemon.start();
+      const cdp = await targetDaemon.getClient();
       const version = await cdp.send<{ product: string }>("Browser.getVersion");
 
       const extMgr = new ExtensionManager();
@@ -315,8 +347,10 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         const pagePath = rest[1] ?? "popup.html";
         if (!id) throw new Error("Usage: agentium ext open <extensionId> [pagePath]");
         const url = buildExtensionPageUrl(id, pagePath);
-        const created = await cdp.send<{ targetId: string }>("Target.createTarget", { url });
-        await cdp.send("Target.activateTarget", { targetId: created.targetId });
+        const created = await cdp.send<{ targetId: string }>("Target.createTarget", {
+          url,
+          background: true
+        });
         const attached = await cdp.send<{ sessionId: string }>("Target.attachToTarget", {
           targetId: created.targetId,
           flatten: true
@@ -405,7 +439,8 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         }
         const created = await cdp.send<{ targetId: string }>("Target.createTarget", {
           url: "about:blank",
-          browserContextId: bucket.browserContextId
+          browserContextId: bucket.browserContextId,
+          background: true
         });
         bucket.tabs.push({ targetId: created.targetId });
         bucket.activeTargetId = created.targetId;
@@ -425,10 +460,12 @@ export async function runCli(argv: readonly string[]): Promise<number> {
             label: activeTask
           });
           await page.goto(rest[0]);
+          const snap = await page.snapshot();
           const tabRec = bucket.tabs.find((t) => t.targetId === created.targetId);
           if (tabRec) tabRec.url = await page.url();
+          bucket.lastRefs = page.exportSnapshotRefs();
           await saveCliStore(stateDir, store);
-          console.log((await page.snapshot()).formatText());
+          console.log(snap.formatText());
         } else {
           console.log(JSON.stringify({ targetId: created.targetId }, null, 2));
         }
@@ -443,7 +480,6 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         bucket.activeTargetId = found.targetId;
         store.activeTask = activeTask;
         await saveCliStore(stateDir, store);
-        await cdp.send("Target.activateTarget", { targetId: found.targetId }).catch(() => undefined);
         console.log(JSON.stringify({ activeTargetId: found.targetId, url: found.url }, null, 2));
         return 0;
       }

@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
@@ -5,6 +6,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import {
   AgentiumDaemon,
   AgentiumRuntime,
@@ -12,6 +14,8 @@ import {
   resolveChromeLaunchPlan
 } from "../src/index.js";
 import { runCli } from "../src/cli.js";
+
+const execFileAsync = promisify(execFile);
 
 const plan = resolveChromeLaunchPlan({ userDataDir: os.tmpdir() });
 const chromeExecutable = findInstalledChromeExecutable(plan.executableCandidates);
@@ -135,6 +139,7 @@ describe("real Chrome E2E & performance benchmark", { skip: !chromeExecutable },
 
   after(async () => {
     await runtime?.close();
+    server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
@@ -570,7 +575,7 @@ describe("real Chrome E2E & performance benchmark", { skip: !chromeExecutable },
 
     try {
       assert.equal(
-        await runCli(["daemon", "start", "--profile", "cli-test", "--state-dir", cliStateDir]),
+        await runCli(["daemon", "start", "--headless", "--profile", "cli-test", "--state-dir", cliStateDir]),
         0
       );
       // Task A inherits seeded profile cookies automatically
@@ -622,6 +627,58 @@ describe("real Chrome E2E & performance benchmark", { skip: !chromeExecutable },
       );
     } finally {
       await runCli(["daemon", "stop", "--state-dir", cliStateDir]).catch(() => undefined);
+    }
+  });
+
+  it("defaults to headful background mode without stealing macOS foreground focus and supports --headless and restart", async () => {
+    const headfulStateDir = path.join(tmpDir, "headful-bg-state");
+    const getFrontmostApp = async (): Promise<string | undefined> => {
+      if (process.platform !== "darwin") return undefined;
+      try {
+        const { stdout } = await execFileAsync("osascript", [
+          "-e",
+          'tell application "System Events" to get name of first application process whose frontmost is true'
+        ]);
+        return stdout.trim();
+      } catch {
+        return undefined;
+      }
+    };
+
+    const frontBefore = await getFrontmostApp();
+
+    try {
+      const startOut = await runCliCapture(["daemon", "start", "--state-dir", headfulStateDir]);
+      const started = JSON.parse(startOut) as { headless: boolean };
+      assert.equal(started.headless, false);
+
+      assert.equal(await runCli(["open", baseUrl, "--state-dir", headfulStateDir]), 0);
+      assert.equal(await runCli(["fill", "@e4", "BgUser", "--state-dir", headfulStateDir]), 0);
+      assert.equal(await runCli(["click", "@e10", "--state-dir", headfulStateDir]), 0);
+
+      if (frontBefore && !frontBefore.toLowerCase().includes("chrome")) {
+        const frontAfter = await getFrontmostApp();
+        assert.notEqual(
+          frontAfter,
+          "Google Chrome",
+          `Headful background automation must not steal focus from ${frontBefore}`
+        );
+      }
+
+      const restartOut = await runCliCapture(["daemon", "restart", "--state-dir", headfulStateDir]);
+      const restarted = JSON.parse(restartOut) as { headless: boolean };
+      assert.equal(restarted.headless, false);
+
+      const headlessOut = await runCliCapture([
+        "daemon",
+        "start",
+        "--headless",
+        "--state-dir",
+        headfulStateDir
+      ]);
+      assert.equal((JSON.parse(headlessOut) as { headless: boolean }).headless, true);
+    } finally {
+      await runCli(["daemon", "stop", "--state-dir", headfulStateDir]).catch(() => undefined);
     }
   });
 });

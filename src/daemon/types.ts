@@ -41,7 +41,7 @@ export interface ChromiumLaunchOptions {
   userDataDir: string;
   /** Remote debugging port bound on localhost (0 lets Chromium pick an open port). */
   remoteDebuggingPort?: number;
-  /** Run headless (default: true). */
+  /** Run headless (default: false; headful background mode unless explicitly enabled). */
   headless?: boolean;
   /** Extra Chromium flags appended after Agentium baseline flags. */
   extraArgs?: readonly string[];
@@ -83,7 +83,7 @@ export const AGENTIUM_BASELINE_FLAGS: readonly string[] = [
  */
 export function buildChromiumLaunchArgs(options: ChromiumLaunchOptions): string[] {
   const port = options.remoteDebuggingPort ?? 0;
-  const headless = options.headless ?? true;
+  const headless = options.headless ?? false;
   const enableStealth = options.enableStealthFlags ?? true;
 
   const args: string[] = [

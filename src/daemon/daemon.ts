@@ -1,8 +1,9 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { closeSync, existsSync, openSync } from "node:fs";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { WebSocketCdpClient } from "../cdp/client.js";
 import {
   resolveChromeLaunchPlan,
@@ -10,6 +11,8 @@ import {
   type ChromiumLaunchOptions,
   type DaemonEndpoint
 } from "./types.js";
+
+const execFileAsync = promisify(execFile);
 
 export interface DaemonStateRecord extends DaemonEndpoint {
   executablePath: string;
@@ -28,7 +31,7 @@ export interface AgentiumDaemonOptions {
   executablePath?: string;
   /** Target upstream release channel (default: "chrome-for-testing"). */
   channel?: ChromeReleaseChannel;
-  /** Run headless (default: true). */
+  /** Run headless (default: false; headful background mode unless explicitly requested). */
   headless?: boolean;
   /** Remote debugging port (0 lets Chrome bind an ephemeral localhost port). */
   remoteDebuggingPort?: number;
@@ -122,6 +125,9 @@ export class AgentiumDaemon {
    * Switch between headless and headful modes while retaining the same persistent userDataDir.
    */
   async setHeadless(headless: boolean): Promise<DaemonStateRecord> {
+    if (!this.state) {
+      await this.tryAttachExisting();
+    }
     if (this.state && this.state.headless === headless && isProcessAlive(this.state.pid)) {
       return this.state;
     }
@@ -152,6 +158,11 @@ export class AgentiumDaemon {
 
     if (exitPromise) {
       await Promise.race([exitPromise, new Promise((r) => setTimeout(r, 2000))]);
+    } else if (pid !== undefined && isProcessAlive(pid)) {
+      const graceDeadline = Date.now() + 2000;
+      while (Date.now() < graceDeadline && isProcessAlive(pid)) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
     }
 
     if (pid !== undefined && isProcessAlive(pid)) {
@@ -176,6 +187,17 @@ export class AgentiumDaemon {
     const activeDir = this.state?.userDataDir ?? this.options.userDataDir;
     if (activeDir) {
       await rm(path.join(activeDir, "DevToolsActivePort"), { force: true }).catch(() => undefined);
+      // If we had to signal Chrome down, wait until SingletonLock clears or no process holds userDataDir.
+      const lockDeadline = Date.now() + 1000;
+      while (Date.now() < lockDeadline && existsSync(path.join(activeDir, "SingletonLock"))) {
+        if (!(await findBrowserPidByUserDataDir(activeDir, 100))) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      if (!(await findBrowserPidByUserDataDir(activeDir, 100))) {
+        await rm(path.join(activeDir, "SingletonLock"), { force: true }).catch(() => undefined);
+      }
     }
 
     this.process = undefined;
@@ -224,10 +246,11 @@ export class AgentiumDaemon {
     // Clear any stale DevToolsActivePort before spawning Chrome so port polling never reads an old endpoint.
     await rm(path.join(userDataDir, "DevToolsActivePort"), { force: true });
 
+    const headless = this.options.headless ?? false;
     const launchOptions: ChromiumLaunchOptions = {
       userDataDir,
       remoteDebuggingPort: this.options.remoteDebuggingPort ?? 0,
-      headless: this.options.headless ?? true,
+      headless,
       enableStealthFlags: this.options.enableStealthFlags ?? true
     };
     if (this.options.channel !== undefined) {
@@ -249,39 +272,56 @@ export class AgentiumDaemon {
     }
 
     const spawnStartedAtMs = Date.now();
-    const detached = this.options.detached ?? false;
-    const chromeLogPath = detached ? path.join(this.stateDir, "chrome.log") : undefined;
-    const logFd = chromeLogPath ? openSync(chromeLogPath, "w") : undefined;
-    const child = spawn(executablePath, plan.args, {
-      stdio: logFd !== undefined ? ["ignore", logFd, logFd] : ["ignore", "pipe", "pipe"],
-      detached
-    });
-    if (logFd !== undefined) {
-      closeSync(logFd);
-    }
-    if (detached) {
-      child.unref();
-    }
-    this.process = child;
+    const startupTimeoutMs = this.options.startupTimeoutMs ?? 15_000;
+    const macAppBundle =
+      process.platform === "darwin" && !headless
+        ? extractMacOsAppBundle(executablePath)
+        : undefined;
 
-    const wsUrl = await this.waitForWebSocketUrl(
-      child,
-      userDataDir,
-      this.options.startupTimeoutMs ?? 15_000,
-      spawnStartedAtMs,
-      chromeLogPath
-    );
+    let wsUrl: string;
+    let pid: number | undefined;
 
-    if (!child.pid) {
+    if (macAppBundle) {
+      // Launch via `open -g -n` on macOS so headful Chrome never activates or steals foreground focus.
+      await execFileAsync("open", ["-g", "-n", "-a", macAppBundle, "--args", ...plan.args]);
+      wsUrl = await waitForDevToolsActivePort(userDataDir, startupTimeoutMs, spawnStartedAtMs);
+      pid = await findBrowserPidByUserDataDir(userDataDir);
+      this.process = undefined;
+    } else {
+      const detached = this.options.detached ?? false;
+      const chromeLogPath = detached ? path.join(this.stateDir, "chrome.log") : undefined;
+      const logFd = chromeLogPath ? openSync(chromeLogPath, "w") : undefined;
+      const child = spawn(executablePath, plan.args, {
+        stdio: logFd !== undefined ? ["ignore", logFd, logFd] : ["ignore", "pipe", "pipe"],
+        detached
+      });
+      if (logFd !== undefined) {
+        closeSync(logFd);
+      }
+      if (detached) {
+        child.unref();
+      }
+      this.process = child;
+      wsUrl = await this.waitForWebSocketUrl(
+        child,
+        userDataDir,
+        startupTimeoutMs,
+        spawnStartedAtMs,
+        chromeLogPath
+      );
+      pid = child.pid;
+    }
+
+    if (!pid) {
       throw new Error("Chrome spawned without a valid PID.");
     }
 
     const record: DaemonStateRecord = {
-      pid: child.pid,
+      pid,
       webSocketDebuggerUrl: wsUrl,
       userDataDir,
       executablePath,
-      headless: this.options.headless ?? true,
+      headless,
       channel: plan.channel,
       startedAt: new Date().toISOString()
     };
@@ -391,4 +431,62 @@ export class AgentiumDaemon {
       }, timeoutMs);
     });
   }
+}
+
+export function extractMacOsAppBundle(executablePath: string): string | undefined {
+  const match = executablePath.match(/^(.*\.app)\/Contents\/MacOS\/[^/]+$/);
+  return match?.[1];
+}
+
+async function waitForDevToolsActivePort(
+  userDataDir: string,
+  timeoutMs: number,
+  spawnStartedAtMs: number
+): Promise<string> {
+  const activePortPath = path.join(userDataDir, "DevToolsActivePort");
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(activePortPath)) {
+      try {
+        const info = await stat(activePortPath);
+        if (info.mtimeMs + 50 >= spawnStartedAtMs) {
+          const content = await readFile(activePortPath, "utf8");
+          const [portLine, pathLine] = content.trim().split(/\r?\n/);
+          if (portLine && pathLine && /^\d+$/.test(portLine.trim())) {
+            return `ws://127.0.0.1:${portLine.trim()}${pathLine.trim()}`;
+          }
+        }
+      } catch {
+        // Retry until DevToolsActivePort write completes.
+      }
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error(`Timed out (${timeoutMs}ms) waiting for DevToolsActivePort in ${userDataDir}`);
+}
+
+async function findBrowserPidByUserDataDir(
+  userDataDir: string,
+  timeoutMs = 3000
+): Promise<number | undefined> {
+  const marker = `--user-data-dir=${userDataDir}`;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const { stdout } = await execFileAsync("ps", ["-axo", "pid=,command="], { encoding: "utf8" });
+      for (const line of stdout.split(/\r?\n/)) {
+        if (line.includes(marker) && !line.includes("--type=")) {
+          const pidStr = line.trim().split(/\s+/)[0];
+          const parsed = pidStr ? Number.parseInt(pidStr, 10) : Number.NaN;
+          if (Number.isFinite(parsed) && parsed > 0) {
+            return parsed;
+          }
+        }
+      }
+    } catch {
+      // Retry briefly if process table snapshot is transient.
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return undefined;
 }
