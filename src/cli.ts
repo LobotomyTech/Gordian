@@ -1,22 +1,18 @@
 #!/usr/bin/env node
-import { existsSync, realpathSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { realpathSync } from "node:fs";
 import path from "node:path";
 import {
   attachCliPage,
   clearCliStore,
+  ensureCliTaskSpace,
   getCliFlag,
-  getCliFlags,
   hasCliFlag,
   loadCliStore,
   parseCliArgs,
   runCliHandoff,
   runCliNodeScript,
-  saveCliStore,
-  seedProfileCookiesIntoContext
+  saveCliStore
 } from "./cli-state.js";
-import { injectCookiesViaCdp } from "./context/cookie-import.js";
-import type { SeedCookie } from "./context/isolation.js";
 import {
   discoverLocalBrowserProfiles,
   importLocalBrowserProfile,
@@ -24,36 +20,34 @@ import {
   type LocalBrowserSource
 } from "./context/profile-store.js";
 import { GordianDaemon, getDefaultStateDir } from "./daemon/daemon.js";
-import { ExtensionManager, buildExtensionPageUrl } from "./extensions/manager.js";
+import type { BrowserStateSnapshot, ProfileInfo, TabInfo, TaskSpaceInfo } from "./electron/types.js";
 import { GordianPage } from "./runtime/page.js";
 
 function printUsage(): void {
-  console.log(`Gordian CLI v0.3 - Agent-native Chromium runtime
+  console.log(`Gordian CLI v0.4 - Built-in Electron/Chromium Desktop Browser & Agent Control
 
 Usage:
-  gordian daemon start [--headless] [--headful] [--profile <id>] [--extension <dir>]... [--load-profile-extensions] [--state-dir <dir>]
-  gordian daemon restart [--headless] [--headful] [--profile <id>] [--extension <dir>]... [--load-profile-extensions] [--state-dir <dir>]
-  gordian daemon headful|headless [--state-dir <dir>]
-  gordian daemon status|stop [--state-dir <dir>]
-  gordian profile discover|list [--state-dir <dir>]
-  gordian profile import --from <chrome|ego|custom> --name <id> [--source-dir <dir>] [--decrypt-cookies] [--safe-storage-password-env <VAR>] [--state-dir <dir>]
-  gordian ext load <dir> | uninstall <id> | open <extensionId> [pagePath]
-  gordian open <url> [--task <name>] [--isolated]
+  gordian app|daemon start [--headless] [--profile <id>] [--state-dir <dir>]
+  gordian app|daemon restart [--headless] [--state-dir <dir>]
+  gordian app|daemon status|stop|focus [--state-dir <dir>]
+  gordian profile list | create <name> [--switch] | switch <id> | discover | import ...
+  gordian task list | new <name> [--profile <id>] [--isolated] | focus <name> | takeover <name> | resume <name> | close <name>
+  gordian tab list | new [url] | switch <indexOrTabId> | close [indexOrTabId]
+  gordian open <url> [--task <name>] [--profile <id>] [--isolated]
   gordian snapshot [--interactive] [--scope <viewport|full_page|subtree>] [--root <@eN>]
   gordian click|hover <refOrSelector>
   gordian fill <refOrSelector> <text>
+  gordian type <refOrSelector> <text>
   gordian select <refOrSelector> <valueOrLabel>
   gordian upload <refOrSelector> <filePath>...
   gordian press <key> [refOrSelector]
   gordian scroll <dx> <dy> [refOrSelector]
   gordian wait <msOrSelector>
-  gordian back | reload | url | title | text [refOrSelector]
+  gordian back | forward | reload | url | title | text [refOrSelector]
   gordian screenshot <outPath> [--full-page]
   gordian eval <expression>
   gordian dialog <accept|dismiss> [promptText]
-  gordian tab list | new [url] | switch <indexOrTargetId> | close [indexOrTargetId]
-  gordian task list | close <name>
-  gordian handoff [--wait] [--headful] [--port <port>] [--ttl <sec>]
+  gordian handoff [--task <name>]
   gordian run [-e <code> | <script.mjs> | -]
 `);
 }
@@ -66,78 +60,6 @@ async function readStdinText(): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-async function switchDaemonHeadless(
-  daemon: GordianDaemon,
-  headless: boolean
-): Promise<number> {
-  const existing = await daemon.tryAttachExisting();
-  if (!existing) {
-    throw new Error("No running Gordian daemon found. Run `gordian daemon start` first.");
-  }
-
-  const store = await loadCliStore(daemon.stateDir);
-  const activeTask = store.activeTask ?? "default";
-  const bucket = store.tasks[activeTask];
-  const activeTab = bucket?.tabs.find((t) => t.targetId === bucket.activeTargetId);
-
-  const client = await daemon.getClient();
-  let currentUrl = activeTab?.url;
-  if (activeTab?.targetId) {
-    try {
-      const attached = await client.send<{ sessionId: string }>("Target.attachToTarget", {
-        targetId: activeTab.targetId,
-        flatten: true
-      });
-      const page = new GordianPage({
-        cdp: client,
-        sessionId: attached.sessionId,
-        targetId: activeTab.targetId,
-        browserContextId: bucket!.browserContextId,
-        label: activeTask
-      });
-      currentUrl = await page.url();
-    } catch {
-      // Fallback to stored URL if live target query fails.
-    }
-  }
-  await client.close().catch(() => undefined);
-
-  const nextDaemon = new GordianDaemon({
-    stateDir: daemon.stateDir,
-    userDataDir: existing.userDataDir,
-    headless,
-    detached: true
-  });
-  await nextDaemon.tryAttachExisting();
-  const nextState = await nextDaemon.setHeadless(headless);
-  await clearCliStore(daemon.stateDir);
-
-  if (currentUrl && currentUrl !== "about:blank") {
-    const cdp = await nextDaemon.getClient();
-    const { page } = await attachCliPage({
-      daemon: nextDaemon,
-      cdp,
-      taskName: activeTask,
-      createIfMissing: true
-    });
-    await page.goto(currentUrl);
-    await cdp.close();
-  }
-
-  console.log(
-    JSON.stringify(
-      {
-        status: "running",
-        ...nextState,
-        restoredUrl: currentUrl ?? null
-      },
-      null,
-      2
-    )
-  );
-  return 0;
-}
-
 export async function runCli(argv: readonly string[]): Promise<number> {
   const parsed = parseCliArgs(argv);
   if (parsed.positionals.length === 0 || hasCliFlag(parsed, "--help") || hasCliFlag(parsed, "-h")) {
@@ -147,90 +69,46 @@ export async function runCli(argv: readonly string[]): Promise<number> {
 
   const stateDir = getCliFlag(parsed, "--state-dir") ?? getDefaultStateDir();
   const [cmd, sub, ...rest] = parsed.positionals;
+  const headless = hasCliFlag(parsed, "--headless");
 
-  if (cmd === "daemon") {
-    const profileFlag = getCliFlag(parsed, "--profile");
-    const explicitHeadless = hasCliFlag(parsed, "--headless");
-    const explicitHeadful = hasCliFlag(parsed, "--headful");
-    const requestedHeadless = explicitHeadless ? true : false;
-
-    const buildDaemonForStart = async (): Promise<GordianDaemon> => {
-      const probe = new GordianDaemon({ stateDir, detached: true });
-      const existing = await probe.tryAttachExisting();
-      const userDataDir = profileFlag
-        ? path.join(stateDir, "profiles", profileFlag)
-        : (existing?.userDataDir ?? path.join(stateDir, "profiles", "default"));
-      if (sub === "restart" && existing) {
-        await probe.stop();
-        await clearCliStore(stateDir);
-      } else if (existing) {
-        const probeClient = await probe.getClient().catch(() => undefined);
-        await probeClient?.close().catch(() => undefined);
-      }
-      const effectiveHeadless =
-        explicitHeadless || explicitHeadful
-          ? requestedHeadless
-          : (sub === "restart" && existing ? existing.headless : false);
-      return new GordianDaemon({
-        stateDir,
-        userDataDir,
-        headless: effectiveHeadless,
-        detached: true
-      });
-    };
-
+  if (cmd === "daemon" || cmd === "app") {
     const daemon = new GordianDaemon({
       stateDir,
-      userDataDir: path.join(stateDir, "profiles", profileFlag ?? "default"),
-      headless: requestedHeadless,
+      headless,
       detached: true
     });
 
     if (sub === "start" || sub === "restart") {
-      const targetDaemon = await buildDaemonForStart();
-      const state =
-        sub === "start" && (explicitHeadless || explicitHeadful)
-          ? await targetDaemon.setHeadless(requestedHeadless)
-          : await targetDaemon.start();
-      const cdp = await targetDaemon.getClient();
-      const version = await cdp.send<{ product: string }>("Browser.getVersion");
-
-      const extMgr = new ExtensionManager();
-      const extensionDirs = getCliFlags(parsed, "--extension");
-      const explicitReport = await extMgr.loadMany(cdp, extensionDirs);
-      const profileReport = hasCliFlag(parsed, "--load-profile-extensions")
-        ? await extMgr.loadFromProfileDir(cdp, path.join(state.userDataDir, "Default"))
-        : { loaded: [], failed: [] };
-
-      let injectedCookieCount = 0;
-      const cookieTemplatePath = path.join(state.userDataDir, "gordian-cookies.json");
-      if (existsSync(cookieTemplatePath)) {
-        const cookies = JSON.parse(await readFile(cookieTemplatePath, "utf8")) as SeedCookie[];
-        injectedCookieCount = await injectCookiesViaCdp(cdp, cookies);
+      if (sub === "restart") {
+        await daemon.tryAttachExisting();
+        await daemon.stop();
+        await clearCliStore(stateDir);
       }
-
+      const state = await daemon.start();
+      const profileFlag = getCliFlag(parsed, "--profile");
+      if (profileFlag) {
+        await daemon.controlRequest("POST", "/v1/profiles", {
+          name: profileFlag,
+          switch: true
+        });
+      }
+      const browserState = await daemon.controlRequest<BrowserStateSnapshot>("GET", "/v1/state");
       console.log(
         JSON.stringify(
           {
             status: "running",
             ...state,
-            product: version.product,
-            injectedCookieCount,
-            extensions: {
-              loaded: [...explicitReport.loaded, ...profileReport.loaded],
-              failed: [...explicitReport.failed, ...profileReport.failed]
-            }
+            chromiumVersion: browserState.chromiumVersion,
+            electronVersion: browserState.electronVersion,
+            activeProfileId: browserState.activeProfileId
           },
           null,
           2
         )
       );
-      await cdp.close();
+      const client = await daemon.getClient().catch(() => undefined);
+      await client?.close().catch(() => undefined);
       return 0;
-    }
-
-    if (sub === "headful" || sub === "headless") {
-      return switchDaemonHeadless(daemon, sub === "headless");
     }
 
     if (sub === "status") {
@@ -239,10 +117,30 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         console.log(JSON.stringify({ status: "stopped" }, null, 2));
         return 0;
       }
-      const cdp = await daemon.getClient();
-      const version = await cdp.send<{ product: string }>("Browser.getVersion");
-      console.log(JSON.stringify({ status: "running", ...existing, product: version.product }, null, 2));
-      await cdp.close();
+      const browserState = await daemon.controlRequest<BrowserStateSnapshot>("GET", "/v1/state");
+      console.log(
+        JSON.stringify(
+          {
+            status: "running",
+            ...existing,
+            chromiumVersion: browserState.chromiumVersion,
+            electronVersion: browserState.electronVersion,
+            activeProfileId: browserState.activeProfileId,
+            activeSpaceId: browserState.activeSpaceId,
+            tabCount: browserState.allTabs.length,
+            taskSpaceCount: browserState.taskSpaces.length
+          },
+          null,
+          2
+        )
+      );
+      return 0;
+    }
+
+    if (sub === "focus") {
+      await daemon.start();
+      await daemon.controlRequest("POST", "/v1/window/focus");
+      console.log(JSON.stringify({ focused: true }, null, 2));
       return 0;
     }
 
@@ -259,11 +157,6 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     if (sub === "discover") {
       const result = await discoverLocalBrowserProfiles();
       console.log(JSON.stringify(result, null, 2));
-      return 0;
-    }
-    if (sub === "list") {
-      const profiles = await listManagedProfiles(stateDir);
-      console.log(JSON.stringify(profiles, null, 2));
       return 0;
     }
     if (sub === "import") {
@@ -302,10 +195,58 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       console.log(JSON.stringify(record, null, 2));
       return 0;
     }
+
+    const daemon = new GordianDaemon({ stateDir, headless, detached: true });
+    const existing = await daemon.tryAttachExisting();
+
+    if (sub === "list") {
+      if (existing) {
+        const res = await daemon.controlRequest<{
+          activeProfileId: string;
+          profiles: ProfileInfo[];
+        }>("GET", "/v1/profiles");
+        console.log(JSON.stringify(res, null, 2));
+        return 0;
+      }
+      const profiles = await listManagedProfiles(stateDir);
+      console.log(JSON.stringify({ profiles }, null, 2));
+      return 0;
+    }
+
+    if (sub === "create") {
+      const name = rest[0] ?? getCliFlag(parsed, "--name");
+      if (!name) throw new Error("Usage: gordian profile create <name> [--switch]");
+      await daemon.start();
+      const res = await daemon.controlRequest<{ profile: ProfileInfo }>("POST", "/v1/profiles", {
+        name,
+        switch: hasCliFlag(parsed, "--switch")
+      });
+      console.log(JSON.stringify(res.profile, null, 2));
+      return 0;
+    }
+
+    if (sub === "switch") {
+      const profileId = rest[0] ?? getCliFlag(parsed, "--name");
+      if (!profileId) throw new Error("Usage: gordian profile switch <id>");
+      await daemon.start();
+      const state = await daemon.controlRequest<BrowserStateSnapshot>(
+        "POST",
+        "/v1/profiles/switch",
+        { profileId }
+      );
+      console.log(
+        JSON.stringify(
+          { activeProfileId: state.activeProfileId, activeTabId: state.activeTabId },
+          null,
+          2
+        )
+      );
+      return 0;
+    }
   }
 
   if (cmd === "run") {
-    const daemon = new GordianDaemon({ stateDir, detached: true });
+    const daemon = new GordianDaemon({ stateDir, headless, detached: true });
     const evalCode = getCliFlag(parsed, "-e") ?? getCliFlag(parsed, "--eval");
     if (evalCode !== undefined) {
       return runCliNodeScript({ daemon, code: evalCode });
@@ -320,101 +261,106 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     throw new Error("Usage: gordian run [-e <code> | <script.mjs> | -]");
   }
 
-  const daemon = new GordianDaemon({ stateDir, detached: true });
+  const daemon = new GordianDaemon({ stateDir, headless, detached: true });
   await daemon.start();
   const cdp = await daemon.getClient();
   const taskName = getCliFlag(parsed, "--task");
+  const profileFlag = getCliFlag(parsed, "--profile");
 
   try {
-    if (cmd === "ext") {
-      const extMgr = new ExtensionManager();
-      if (sub === "load") {
-        const dir = rest[0];
-        if (!dir) throw new Error("Usage: gordian ext load <dir>");
-        const loaded = await extMgr.loadUnpacked(cdp, dir);
-        console.log(JSON.stringify(loaded, null, 2));
-        return 0;
-      }
-      if (sub === "uninstall") {
-        const id = rest[0];
-        if (!id) throw new Error("Usage: gordian ext uninstall <id>");
-        await extMgr.uninstall(cdp, id);
-        console.log(JSON.stringify({ uninstalled: id }, null, 2));
-        return 0;
-      }
-      if (sub === "open") {
-        const id = rest[0];
-        const pagePath = rest[1] ?? "popup.html";
-        if (!id) throw new Error("Usage: gordian ext open <extensionId> [pagePath]");
-        const url = buildExtensionPageUrl(id, pagePath);
-        const created = await cdp.send<{ targetId: string }>("Target.createTarget", {
-          url,
-          background: true
-        });
-        const attached = await cdp.send<{ sessionId: string }>("Target.attachToTarget", {
-          targetId: created.targetId,
-          flatten: true
-        });
-        const store = await loadCliStore(stateDir);
-        const bucket = store.tasks.default ?? { browserContextId: "default", tabs: [] };
-        bucket.tabs.push({ targetId: created.targetId, url });
-        bucket.activeTargetId = created.targetId;
-        store.tasks.default = bucket;
-        store.activeTask = "default";
-        await saveCliStore(stateDir, store);
-
-        const page = new GordianPage({
-          cdp,
-          sessionId: attached.sessionId,
-          targetId: created.targetId,
-          browserContextId: "default",
-          label: "ext",
-          stealth: false
-        });
-        await page.init();
-        await page.waitForLoadState();
-        console.log((await page.snapshot()).formatText());
-        return 0;
-      }
-    }
-
     if (cmd === "handoff") {
-      const port = Number.parseInt(getCliFlag(parsed, "--port") ?? "43110", 10);
-      const ttlSeconds = Number.parseInt(getCliFlag(parsed, "--ttl") ?? "600", 10);
-      const host = getCliFlag(parsed, "--host") ?? "127.0.0.1";
       return await runCliHandoff({
         daemon,
-        cdp,
-        ...(taskName !== undefined ? { taskName } : {}),
-        headful: hasCliFlag(parsed, "--headful"),
-        wait: hasCliFlag(parsed, "--wait"),
-        port,
-        host,
-        ttlSeconds
+        ...(taskName !== undefined ? { taskName } : {})
       });
     }
 
     if (cmd === "task") {
-      const store = await loadCliStore(stateDir);
       if (sub === "list") {
-        console.log(JSON.stringify(store, null, 2));
+        const live = await daemon.controlRequest<{
+          activeSpaceId: string | null;
+          taskSpaces: TaskSpaceInfo[];
+        }>("GET", "/v1/taskspaces");
+        console.log(JSON.stringify(live, null, 2));
         return 0;
       }
+
+      if (sub === "new") {
+        const name = rest[0] ?? taskName;
+        if (!name) throw new Error("Usage: gordian task new <name> [--profile <id>] [--isolated]");
+        const created = await ensureCliTaskSpace({
+          daemon,
+          taskName: name,
+          ...(profileFlag !== undefined ? { profileId: profileFlag } : {}),
+          isolated: hasCliFlag(parsed, "--isolated"),
+          activate: true
+        });
+        const store = await loadCliStore(stateDir);
+        store.tasks[name] = {
+          spaceId: created.taskSpace.spaceId,
+          profileId: created.taskSpace.profileId,
+          browserContextId: created.taskSpace.partition,
+          activeTargetId: created.tab.targetId,
+          activeTabId: created.tab.tabId,
+          tabs: [
+            {
+              tabId: created.tab.tabId,
+              targetId: created.tab.targetId,
+              label: created.tab.label,
+              url: created.tab.url
+            }
+          ]
+        };
+        store.activeTask = name;
+        await saveCliStore(stateDir, store);
+        console.log(JSON.stringify(created, null, 2));
+        return 0;
+      }
+
+      if (sub === "focus") {
+        const name = rest[0] ?? taskName;
+        if (!name) throw new Error("Usage: gordian task focus <nameOrSpaceId>");
+        const state = await daemon.controlRequest<BrowserStateSnapshot>(
+          "POST",
+          `/v1/taskspaces/${encodeURIComponent(name)}/activate`
+        );
+        console.log(
+          JSON.stringify(
+            { activeSpaceId: state.activeSpaceId, activeTabId: state.activeTabId },
+            null,
+            2
+          )
+        );
+        return 0;
+      }
+
+      if (sub === "takeover" || sub === "resume") {
+        const name = rest[0] ?? taskName;
+        if (!name) throw new Error(`Usage: gordian task ${sub} <nameOrSpaceId>`);
+        const ownership = sub === "takeover" ? "human" : "agent";
+        const res = await daemon.controlRequest<{ taskSpace: TaskSpaceInfo }>(
+          "POST",
+          `/v1/taskspaces/${encodeURIComponent(name)}/ownership`,
+          { ownership }
+        );
+        console.log(JSON.stringify(res, null, 2));
+        return 0;
+      }
+
       if (sub === "close") {
+        const store = await loadCliStore(stateDir);
         const targetTask = rest[0] ?? taskName ?? store.activeTask;
         const bucket = store.tasks[targetTask];
-        if (!bucket) throw new Error(`Unknown CLI task: ${targetTask}`);
-        if (bucket.browserContextId !== "default") {
-          await cdp
-            .send("Target.disposeBrowserContext", { browserContextId: bucket.browserContextId })
-            .catch(() => undefined);
-        }
+        const spaceRef = bucket?.spaceId ?? targetTask;
+        await daemon.controlRequest("DELETE", `/v1/taskspaces/${encodeURIComponent(spaceRef)}`);
         delete store.tasks[targetTask];
         if (store.activeTask === targetTask) {
           store.activeTask = Object.keys(store.tasks)[0] ?? "default";
         }
         await saveCliStore(stateDir, store);
-        console.log(JSON.stringify({ closedTask: targetTask, activeTask: store.activeTask }, null, 2));
+        console.log(
+          JSON.stringify({ closedTask: targetTask, activeTask: store.activeTask }, null, 2)
+        );
         return 0;
       }
     }
@@ -425,81 +371,132 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       let bucket = store.tasks[activeTask];
 
       if (sub === "list") {
-        console.log(JSON.stringify({ task: activeTask, ...(bucket ?? { tabs: [] }) }, null, 2));
+        const query = bucket?.spaceId ? `?spaceId=${encodeURIComponent(bucket.spaceId)}` : "";
+        const res = await daemon.controlRequest<{ activeTabId: string | null; tabs: TabInfo[] }>(
+          "GET",
+          `/v1/tabs${query}`
+        );
+        console.log(JSON.stringify({ task: activeTask, ...res }, null, 2));
         return 0;
       }
+
       if (sub === "new") {
         if (!bucket) {
-          const ctx = await cdp.send<{ browserContextId: string }>("Target.createBrowserContext", {
-            disposeOnDetach: false
+          const created = await ensureCliTaskSpace({
+            daemon,
+            taskName: activeTask,
+            ...(profileFlag !== undefined ? { profileId: profileFlag } : {}),
+            isolated: hasCliFlag(parsed, "--isolated"),
+            activate: true
           });
-          await seedProfileCookiesIntoContext(daemon, cdp, ctx.browserContextId);
-          bucket = { browserContextId: ctx.browserContextId, tabs: [] };
+          bucket = {
+            spaceId: created.taskSpace.spaceId,
+            profileId: created.taskSpace.profileId,
+            browserContextId: created.taskSpace.partition,
+            activeTargetId: created.tab.targetId,
+            activeTabId: created.tab.tabId,
+            tabs: [
+              {
+                tabId: created.tab.tabId,
+                targetId: created.tab.targetId,
+                label: created.tab.label,
+                url: created.tab.url
+              }
+            ]
+          };
           store.tasks[activeTask] = bucket;
+          store.activeTask = activeTask;
         }
-        const created = await cdp.send<{ targetId: string }>("Target.createTarget", {
+
+        const { tab } = await daemon.controlRequest<{ tab: TabInfo }>("POST", "/v1/tabs", {
+          spaceId: bucket.spaceId,
           url: "about:blank",
-          browserContextId: bucket.browserContextId,
-          background: true
+          activate: true
         });
-        bucket.tabs.push({ targetId: created.targetId });
-        bucket.activeTargetId = created.targetId;
+
+        bucket.tabs.push({
+          tabId: tab.tabId,
+          targetId: tab.targetId,
+          label: tab.label,
+          url: tab.url
+        });
+        bucket.activeTabId = tab.tabId;
+        bucket.activeTargetId = tab.targetId;
         store.activeTask = activeTask;
         await saveCliStore(stateDir, store);
 
         if (rest[0]) {
           const attached = await cdp.send<{ sessionId: string }>("Target.attachToTarget", {
-            targetId: created.targetId,
+            targetId: tab.targetId,
             flatten: true
           });
           const page = new GordianPage({
             cdp,
             sessionId: attached.sessionId,
-            targetId: created.targetId,
+            targetId: tab.targetId,
             browserContextId: bucket.browserContextId,
-            label: activeTask
+            label: tab.label
           });
+          await page.init();
           await page.goto(rest[0]);
           const snap = await page.snapshot();
-          const tabRec = bucket.tabs.find((t) => t.targetId === created.targetId);
+          const tabRec = bucket.tabs.find((t) => t.tabId === tab.tabId);
           if (tabRec) tabRec.url = await page.url();
           bucket.lastRefs = page.exportSnapshotRefs();
           await saveCliStore(stateDir, store);
           console.log(snap.formatText());
         } else {
-          console.log(JSON.stringify({ targetId: created.targetId }, null, 2));
+          console.log(JSON.stringify(tab, null, 2));
         }
         return 0;
       }
+
       if (sub === "switch") {
         const selector = rest[0];
-        if (!selector || !bucket) throw new Error("Usage: gordian tab switch <indexOrTargetId>");
+        if (!selector || !bucket) throw new Error("Usage: gordian tab switch <indexOrTabId>");
         const idx = /^\d+$/.test(selector) ? Number.parseInt(selector, 10) : -1;
-        const found = idx >= 0 ? bucket.tabs[idx] : bucket.tabs.find((t) => t.targetId === selector);
+        const found =
+          idx >= 0
+            ? bucket.tabs[idx]
+            : bucket.tabs.find(
+                (t) => t.tabId === selector || t.targetId === selector || t.label === selector
+              );
         if (!found) throw new Error(`Tab not found: ${selector}`);
+        await daemon.controlRequest("POST", `/v1/tabs/${encodeURIComponent(found.tabId)}/activate`);
+        bucket.activeTabId = found.tabId;
         bucket.activeTargetId = found.targetId;
         store.activeTask = activeTask;
         await saveCliStore(stateDir, store);
-        console.log(JSON.stringify({ activeTargetId: found.targetId, url: found.url }, null, 2));
+        console.log(JSON.stringify(found, null, 2));
         return 0;
       }
+
       if (sub === "close") {
         if (!bucket) throw new Error(`No tabs in task: ${activeTask}`);
         const selector = rest[0];
         const idx = selector && /^\d+$/.test(selector) ? Number.parseInt(selector, 10) : -1;
-        const targetId = selector
+        const found = selector
           ? idx >= 0
-            ? bucket.tabs[idx]?.targetId
-            : selector
-          : bucket.activeTargetId;
-        if (!targetId) throw new Error("No target tab to close");
-        await cdp.send("Target.closeTarget", { targetId }).catch(() => undefined);
-        bucket.tabs = bucket.tabs.filter((t) => t.targetId !== targetId);
-        if (bucket.activeTargetId === targetId) {
+            ? bucket.tabs[idx]
+            : bucket.tabs.find(
+                (t) => t.tabId === selector || t.targetId === selector || t.label === selector
+              )
+          : bucket.tabs.find((t) => t.tabId === bucket!.activeTabId);
+        if (!found) throw new Error("No target tab to close");
+        await daemon.controlRequest("DELETE", `/v1/tabs/${encodeURIComponent(found.tabId)}`);
+        bucket.tabs = bucket.tabs.filter((t) => t.tabId !== found.tabId);
+        if (bucket.activeTabId === found.tabId) {
+          bucket.activeTabId = bucket.tabs[0]?.tabId;
           bucket.activeTargetId = bucket.tabs[0]?.targetId;
         }
         await saveCliStore(stateDir, store);
-        console.log(JSON.stringify({ closedTargetId: targetId, activeTargetId: bucket.activeTargetId ?? null }, null, 2));
+        console.log(
+          JSON.stringify(
+            { closedTabId: found.tabId, activeTabId: bucket.activeTabId ?? null },
+            null,
+            2
+          )
+        );
         return 0;
       }
     }
@@ -510,8 +507,10 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         daemon,
         cdp,
         ...(taskName !== undefined ? { taskName } : {}),
+        ...(profileFlag !== undefined ? { profileId: profileFlag } : {}),
         createIfMissing: true,
-        isolated: hasCliFlag(parsed, "--isolated")
+        isolated: hasCliFlag(parsed, "--isolated"),
+        activate: !hasCliFlag(parsed, "--background")
       });
       await page.goto(sub);
       const snap = await page.snapshot();
@@ -526,7 +525,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       return 0;
     }
 
-    const { page, store, taskName: resolvedTask } = await attachCliPage({
+    const { page, store, taskName: resolvedTask, tabId } = await attachCliPage({
       daemon,
       cdp,
       ...(taskName !== undefined ? { taskName } : {}),
@@ -568,6 +567,15 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       if (isRefLike(sub) && !page.getLastSnapshot()) await page.snapshot();
       await page.fill(sub, value);
       console.log(`filled ${sub}`);
+      return 0;
+    }
+
+    if (cmd === "type") {
+      const value = rest[0];
+      if (!sub || value === undefined) throw new Error("Usage: gordian type <refOrSelector> <text>");
+      if (isRefLike(sub) && !page.getLastSnapshot()) await page.snapshot();
+      await page.type(sub, value);
+      console.log(`typed ${sub}`);
       return 0;
     }
 
@@ -622,6 +630,21 @@ export async function runCli(argv: readonly string[]): Promise<number> {
 
     if (cmd === "back") {
       await page.back();
+      const snap = await page.snapshot();
+      const bucket = store.tasks[resolvedTask];
+      if (bucket) {
+        bucket.lastRefs = page.exportSnapshotRefs();
+        await saveCliStore(stateDir, store);
+      }
+      console.log(snap.formatText());
+      return 0;
+    }
+
+    if (cmd === "forward") {
+      if (tabId) {
+        await daemon.controlRequest("POST", `/v1/tabs/${encodeURIComponent(tabId)}/forward`);
+        await page.waitForLoadState();
+      }
       const snap = await page.snapshot();
       const bucket = store.tasks[resolvedTask];
       if (bucket) {

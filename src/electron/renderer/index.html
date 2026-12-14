@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; img-src 'self' data: https: http:; style-src 'self' 'unsafe-inline'; script-src 'self';"
+    />
+    <title>Gordian</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="top-chrome">
+        <div class="tabbar">
+          <div class="traffic-spacer" aria-hidden="true"></div>
+          <button
+            id="btn-sidebar"
+            class="icon-btn"
+            type="button"
+            title="Toggle Sidebar (⌘\)"
+            aria-label="Toggle Sidebar"
+          >
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+              <rect x="1.75" y="2.5" width="12.5" height="11" rx="2" />
+              <line x1="6" y1="2.5" x2="6" y2="13.5" />
+            </svg>
+          </button>
+
+          <div id="tab-strip" class="tab-strip" role="tablist"></div>
+
+          <button
+            id="btn-new-tab"
+            class="icon-btn"
+            type="button"
+            title="New Tab (⌘T)"
+            aria-label="New Tab"
+          >
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+              <line x1="8" y1="3" x2="8" y2="13" />
+              <line x1="3" y1="8" x2="13" y2="8" />
+            </svg>
+          </button>
+
+          <div class="tabbar-spacer"></div>
+
+          <div id="engine-status" class="engine-pill" title="Built-in Electron Chromium CDP">
+            <span class="status-dot dot-ready"></span>
+            <span id="cdp-label">CDP</span>
+          </div>
+        </div>
+
+        <div class="navbar">
+          <div class="nav-controls">
+            <button id="btn-back" class="icon-btn" type="button" title="Back (⌘[)" aria-label="Back">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+                <path d="M9.75 3.5L5.25 8l4.5 4.5" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+            <button
+              id="btn-forward"
+              class="icon-btn"
+              type="button"
+              title="Forward (⌘])"
+              aria-label="Forward"
+            >
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+                <path d="M6.25 3.5L10.75 8l-4.5 4.5" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+            <button id="btn-reload" class="icon-btn" type="button" title="Reload (⌘R)" aria-label="Reload">
+              <svg id="icon-reload" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+                <path d="M13 8a5 5 0 1 1-1.35-3.42" stroke-linecap="round" />
+                <path d="M13 3.25v2.4h-2.4" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+          </div>
+
+          <form id="address-form" class="omnibox" autocomplete="off">
+            <span id="security-icon" class="security-icon" aria-hidden="true">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+                <rect x="3.5" y="7" width="9" height="6.5" rx="1.5" />
+                <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" />
+              </svg>
+            </span>
+            <input
+              id="address-input"
+              class="address-input"
+              type="text"
+              spellcheck="false"
+              placeholder="Search or enter address"
+              aria-label="Address bar"
+            />
+            <div id="loading-bar" class="loading-bar"></div>
+          </form>
+
+          <div class="nav-right">
+            <div id="taskspace-banner" class="taskspace-banner hidden">
+              <span id="ts-ownership-dot" class="status-dot dot-agent"></span>
+              <span id="ts-banner-name" class="ts-banner-name"></span>
+              <button id="btn-ts-ownership" class="pill-action" type="button">Take Over</button>
+            </div>
+
+            <button
+              id="btn-profile-chip"
+              class="profile-chip"
+              type="button"
+              title="Active Profile (click to toggle sidebar)"
+            >
+              <span id="profile-chip-dot" class="profile-dot"></span>
+              <span id="profile-chip-name">Default</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <aside id="sidebar" class="sidebar">
+        <div class="sidebar-scroll">
+          <section class="sidebar-section">
+            <div class="section-header">
+              <span>WORKSPACE</span>
+            </div>
+            <button id="btn-browse-mode" class="nav-row active" type="button">
+              <span class="row-left">
+                <svg class="row-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+                  <circle cx="8" cy="8" r="5.75" />
+                  <path d="M2.5 8h11M8 2.25c1.6 1.7 2.4 3.6 2.4 5.75S9.6 12.05 8 13.75C6.4 12.05 5.6 10.15 5.6 8S6.4 3.95 8 2.25Z" />
+                </svg>
+                <span class="row-title">Browse</span>
+              </span>
+              <span id="human-tab-count" class="row-count">1</span>
+            </button>
+          </section>
+
+          <section class="sidebar-section">
+            <div class="section-header">
+              <span>TASKSPACES</span>
+              <button
+                id="btn-add-taskspace"
+                class="mini-btn"
+                type="button"
+                title="New TaskSpace"
+                aria-label="New TaskSpace"
+              >
+                +
+              </button>
+            </div>
+            <div id="taskspace-list" class="item-list"></div>
+          </section>
+
+          <section class="sidebar-section">
+            <div class="section-header">
+              <span>PROFILES</span>
+              <button
+                id="btn-add-profile"
+                class="mini-btn"
+                type="button"
+                title="Create Profile"
+                aria-label="Create Profile"
+              >
+                +
+              </button>
+            </div>
+            <form id="new-profile-form" class="inline-form hidden">
+              <input
+                id="new-profile-input"
+                type="text"
+                maxlength="32"
+                placeholder="e.g. work, apple, reddit"
+                autocomplete="off"
+              />
+              <button type="submit" class="inline-submit">Add</button>
+            </form>
+            <div id="profile-list" class="item-list"></div>
+          </section>
+        </div>
+
+        <footer class="sidebar-footer">
+          <div id="footer-chromium" class="footer-meta">Chromium —</div>
+          <div id="footer-endpoints" class="footer-meta">CDP — · API —</div>
+        </footer>
+      </aside>
+    </div>
+
+    <script src="./app.js"></script>
+  </body>
+</html>

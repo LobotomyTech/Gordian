@@ -95,9 +95,40 @@ interface FrameTreeNode {
   childFrames?: FrameTreeNode[];
 }
 
+interface FrameSessionEntry {
+  frameId: string;
+  parentId?: string;
+  cdpSessionId: string;
+  sessionRootFrameId: string;
+  isOopif: boolean;
+}
+
+interface TargetInfoEntry {
+  targetId: string;
+  type: string;
+  parentFrameId?: string;
+  url?: string;
+}
+
+export interface BoundingBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 interface ResolvedElement {
   backendDOMNodeId: number;
   objectId: string;
+  cdpSessionId: string;
+  frameId?: string;
+}
+
+interface ElementCoordinates {
+  box: BoundingBox;
+  viewportPoint: { x: number; y: number };
+  dispatchSessionId: string;
+  dispatchPoint: { x: number; y: number };
 }
 
 /**
@@ -118,6 +149,11 @@ export class GordianPage {
   private lastSnapshot: AccessibilitySnapshot | undefined;
   private pendingDialog: DialogInfo | undefined;
   private initialized = false;
+  private mainFrameId: string | undefined;
+  private focusedSessionId: string | undefined;
+  private focusedElement: ResolvedElement | undefined;
+  private readonly frameMap = new Map<string, FrameSessionEntry>();
+  private readonly oopifSessions = new Map<string, { targetId: string; sessionId: string }>();
 
   readonly mouse: {
     click: (x: number, y: number, options?: { clickCount?: number; button?: "left" | "right" | "middle" }) => Promise<void>;
@@ -203,7 +239,7 @@ export class GordianPage {
     this.keyboard = {
       down: async (key) => {
         const def = resolveKeyInput(key);
-        await this.send("Input.dispatchKeyEvent", {
+        await this.sendToFocused("Input.dispatchKeyEvent", {
           type: "keyDown",
           key: def.key,
           code: def.code,
@@ -212,7 +248,7 @@ export class GordianPage {
       },
       up: async (key) => {
         const def = resolveKeyInput(key);
-        await this.send("Input.dispatchKeyEvent", {
+        await this.sendToFocused("Input.dispatchKeyEvent", {
           type: "keyUp",
           key: def.key,
           code: def.code,
@@ -223,15 +259,17 @@ export class GordianPage {
         await this.dispatchKeyChord(key);
       },
       type: async (text) => {
+        const sessionId = await this.resolveFocusedSessionId();
         for (const ch of text) {
-          await this.send("Input.dispatchKeyEvent", { type: "char", text: ch });
+          const def = ch === "\n" || ch === "\r" ? KEY_MAP.Enter! : resolveKeyInput(ch);
+          await this.dispatchSingleKey(def, 0, sessionId);
         }
       },
       insertText: async (text) => {
-        await this.send("Input.insertText", { text });
+        await this.sendToFocused("Input.insertText", { text });
       },
       paste: async (text) => {
-        await this.send("Input.insertText", { text });
+        await this.dispatchPasteText(text);
       }
     };
   }
@@ -277,6 +315,110 @@ export class GordianPage {
     return this.cdp.send<TResult>(method, params, this.sessionId);
   }
 
+  private async sendToSession<TResult = unknown>(
+    sessionId: string,
+    method: string,
+    params?: Record<string, unknown>
+  ): Promise<TResult> {
+    return this.cdp.send<TResult>(method, params, sessionId);
+  }
+
+  private async sendToFocused<TResult = unknown>(
+    method: string,
+    params?: Record<string, unknown>
+  ): Promise<TResult> {
+    const sessionId = await this.resolveFocusedSessionId();
+    return this.cdp.send<TResult>(method, params, sessionId);
+  }
+
+  private async resolveFocusedSessionId(): Promise<string> {
+    if (this.focusedSessionId) {
+      return this.focusedSessionId;
+    }
+    if (this.frameMap.size === 0) {
+      await this.refreshFrameMap().catch(() => undefined);
+    }
+    if (this.oopifSessions.size === 0) {
+      return this.sessionId;
+    }
+
+    // Walk activeElement across nested/cross-origin iframes without requiring OS window activation.
+    let currentSessionId = this.sessionId;
+    const visited = new Set<string>();
+    while (!visited.has(currentSessionId)) {
+      visited.add(currentSessionId);
+      const activeEval = await this.sendToSession<{
+        result?: { objectId?: string };
+      }>(currentSessionId, "Runtime.evaluate", {
+        expression: `(() => {
+          let active = document.activeElement;
+          while (active) {
+            if (active.shadowRoot && active.shadowRoot.activeElement) {
+              active = active.shadowRoot.activeElement;
+              continue;
+            }
+            try {
+              if (active.tagName === "IFRAME" && active.contentDocument && active.contentDocument.activeElement) {
+                active = active.contentDocument.activeElement;
+                continue;
+              }
+            } catch {}
+            break;
+          }
+          return active && active.tagName === "IFRAME" ? active : null;
+        })()`,
+        returnByValue: false
+      }).catch(() => undefined);
+
+      const iframeObjectId = activeEval?.result?.objectId;
+      if (!iframeObjectId) {
+        break;
+      }
+
+      const described = await this.sendToSession<{
+        node?: { backendNodeId?: number };
+      }>(currentSessionId, "DOM.describeNode", { objectId: iframeObjectId }).catch(() => undefined);
+      const ownerBackendId = described?.node?.backendNodeId;
+      if (ownerBackendId === undefined) {
+        break;
+      }
+
+      let matchedSessionId: string | undefined;
+      for (const entry of this.oopifSessions.values()) {
+        try {
+          const owner = await this.sendToSession<{ backendNodeId?: number }>(
+            currentSessionId,
+            "DOM.getFrameOwner",
+            { frameId: entry.targetId }
+          );
+          if (owner.backendNodeId === ownerBackendId) {
+            matchedSessionId = entry.sessionId;
+            break;
+          }
+        } catch {
+          // Non-child OOPIFs ignore getFrameOwner errors on this parent session.
+        }
+      }
+      if (!matchedSessionId) {
+        break;
+      }
+      currentSessionId = matchedSessionId;
+    }
+
+    if (currentSessionId !== this.sessionId) {
+      this.focusedSessionId = currentSessionId;
+    }
+    return currentSessionId;
+  }
+
+  private resetFrameState(): void {
+    this.lastSnapshot = undefined;
+    this.mainFrameId = undefined;
+    this.focusedSessionId = undefined;
+    this.focusedElement = undefined;
+    this.frameMap.clear();
+  }
+
   async cdpCommand<TResult = unknown>(
     method: string,
     params?: Record<string, unknown>
@@ -305,7 +447,7 @@ export class GordianPage {
       throw new Error(`Navigation failed for ${url}: ${nav.errorText}`);
     }
     await loadPromise;
-    this.lastSnapshot = undefined;
+    this.resetFrameState();
   }
 
   async reload(timeoutMs = 30_000): Promise<void> {
@@ -316,7 +458,7 @@ export class GordianPage {
     );
     await this.send("Page.reload");
     await loadPromise;
-    this.lastSnapshot = undefined;
+    this.resetFrameState();
   }
 
   async url(): Promise<string> {
@@ -366,7 +508,7 @@ export class GordianPage {
     }
     await this.send("Page.navigateToHistoryEntry", { entryId: prev.id });
     await this.waitForLoadState("domcontentloaded");
-    this.lastSnapshot = undefined;
+    this.resetFrameState();
   }
 
   async forward(): Promise<void> {
@@ -379,7 +521,7 @@ export class GordianPage {
     }
     await this.send("Page.navigateToHistoryEntry", { entryId: next.id });
     await this.waitForLoadState("domcontentloaded");
-    this.lastSnapshot = undefined;
+    this.resetFrameState();
   }
 
   async text(target?: string): Promise<string> {
@@ -387,11 +529,15 @@ export class GordianPage {
       return this.evaluate<string>(() => (document.body?.innerText ?? "").trim());
     }
     const el = await this.resolveTarget(target);
-    const res = await this.send<{ result?: { value?: string } }>("Runtime.callFunctionOn", {
-      objectId: el.objectId,
-      returnByValue: true,
-      functionDeclaration: `function() { return (this.innerText || this.textContent || "").trim(); }`
-    });
+    const res = await this.sendToSession<{ result?: { value?: string } }>(
+      el.cdpSessionId,
+      "Runtime.callFunctionOn",
+      {
+        objectId: el.objectId,
+        returnByValue: true,
+        functionDeclaration: `function() { return (this.innerText || this.textContent || "").trim(); }`
+      }
+    );
     return res.result?.value ?? "";
   }
 
@@ -451,15 +597,19 @@ export class GordianPage {
         if (state === "attached") {
           return;
         }
-        const vis = await this.send<{ result?: { value?: boolean } }>("Runtime.callFunctionOn", {
-          objectId: el.objectId,
-          returnByValue: true,
-          functionDeclaration: `function() {
-            const style = window.getComputedStyle(this);
-            const r = this.getBoundingClientRect();
-            return style.display !== "none" && style.visibility !== "hidden" && (r.width > 0 || r.height > 0);
-          }`
-        });
+        const vis = await this.sendToSession<{ result?: { value?: boolean } }>(
+          el.cdpSessionId,
+          "Runtime.callFunctionOn",
+          {
+            objectId: el.objectId,
+            returnByValue: true,
+            functionDeclaration: `function() {
+              const style = window.getComputedStyle(this);
+              const r = this.getBoundingClientRect();
+              return style.display !== "none" && style.visibility !== "hidden" && (r.width > 0 || r.height > 0);
+            }`
+          }
+        );
         if (vis.result?.value) {
           return;
         }
@@ -491,21 +641,27 @@ export class GordianPage {
   }
 
   /**
-   * Capture an accessibility tree `@ref` snapshot across the main frame and child iframes.
+   * Capture an accessibility tree `@ref` snapshot across the main frame and child iframes (including OOPIFs).
    */
   async snapshot(options: SnapshotOptions = {}): Promise<AccessibilitySnapshot> {
     await this.init();
-    const { frameTree } = await this.send<{ frameTree: FrameTreeNode }>("Page.getFrameTree");
-    const allFrameIds = collectFrameIds(frameTree);
+    await this.refreshFrameMap();
+    const mainFrameId = this.mainFrameId!;
 
-    let rootFrameId = frameTree.frame.id;
+    let rootFrameId = mainFrameId;
     let rootAxNodeId: string | undefined;
 
     if (options.scope === "subtree" && options.root) {
       const refNode = this.lastSnapshot?.resolveRef(options.root);
       if (refNode) {
         if (refNode.role === "Iframe" && refNode.backendDOMNodeId !== undefined) {
-          const childFrameId = await this.resolveIframeFrameId(refNode.backendDOMNodeId);
+          const parentSessionId = refNode.frameId
+            ? (this.frameMap.get(refNode.frameId)?.cdpSessionId ?? this.sessionId)
+            : this.sessionId;
+          const childFrameId = await this.resolveIframeFrameId(
+            refNode.backendDOMNodeId,
+            parentSessionId
+          );
           if (childFrameId) {
             rootFrameId = childFrameId;
           }
@@ -520,36 +676,57 @@ export class GordianPage {
 
     const combinedNodes: RawAxNode[] = [];
     if (options.scope === "subtree") {
-      const res = await this.send<{ nodes: RawAxNode[] }>("Accessibility.getFullAXTree", {
-        frameId: rootFrameId
-      });
+      const frameSessionId = this.frameMap.get(rootFrameId)?.cdpSessionId ?? this.sessionId;
+      const res = await this.sendToSession<{ nodes: RawAxNode[] }>(
+        frameSessionId,
+        "Accessibility.getFullAXTree",
+        { frameId: rootFrameId }
+      );
       for (const n of res.nodes) {
         combinedNodes.push({ ...n, frameId: n.frameId ?? rootFrameId });
       }
     } else {
       const mainRes = await this.send<{ nodes: RawAxNode[] }>("Accessibility.getFullAXTree", {
-        frameId: frameTree.frame.id
+        frameId: mainFrameId
       });
       const mainNodes = mainRes.nodes.map((n) => ({
         ...n,
-        frameId: n.frameId ?? frameTree.frame.id
+        frameId: n.frameId ?? mainFrameId
       }));
       combinedNodes.push(...mainNodes);
 
-      // Fetch child iframe AX subtrees and attach their root nodes cleanly.
-      const iframeParent = mainNodes.find((n) => n.role?.value === "Iframe");
-      for (const childFrameId of allFrameIds) {
-        if (childFrameId === frameTree.frame.id) {
+      const iframeByOwnerKey = new Map<string, RawAxNode>();
+      const registerIframes = (nodes: RawAxNode[], cdpSessionId: string): void => {
+        for (const n of nodes) {
+          if (n.role?.value === "Iframe" && n.backendDOMNodeId !== undefined) {
+            iframeByOwnerKey.set(`${cdpSessionId}:${n.backendDOMNodeId}`, n);
+          }
+        }
+      };
+      registerIframes(mainNodes, this.sessionId);
+
+      const fallbackIframeParent = mainNodes.find((n) => n.role?.value === "Iframe");
+      for (const entry of this.frameMap.values()) {
+        if (entry.frameId === mainFrameId) {
           continue;
         }
         try {
-          const childRes = await this.send<{ nodes: RawAxNode[] }>(
+          const childRes = await this.sendToSession<{ nodes: RawAxNode[] }>(
+            entry.cdpSessionId,
             "Accessibility.getFullAXTree",
-            { frameId: childFrameId }
+            { frameId: entry.frameId }
           );
-          const prefixed = prefixAxSubtree(childRes.nodes, childFrameId);
-          if (prefixed.length > 0 && iframeParent) {
-            iframeParent.childIds = [...(iframeParent.childIds ?? []), prefixed[0]!.nodeId];
+          const prefixed = prefixAxSubtree(childRes.nodes, entry.frameId);
+          registerIframes(prefixed, entry.cdpSessionId);
+          if (prefixed.length > 0) {
+            const parentAx = await this.findParentIframeAxNode(
+              entry,
+              iframeByOwnerKey,
+              fallbackIframeParent
+            );
+            if (parentAx) {
+              parentAx.childIds = [...(parentAx.childIds ?? []), prefixed[0]!.nodeId];
+            }
           }
           combinedNodes.push(...prefixed);
         } catch {
@@ -571,10 +748,27 @@ export class GordianPage {
     return built;
   }
 
+  async boundingBox(target: string): Promise<BoundingBox | null> {
+    try {
+      const el = await this.resolveTarget(target);
+      const coords = await this.computeElementCoordinates(el);
+      return coords.box;
+    } catch {
+      return null;
+    }
+  }
+
   async click(target: string, options?: { clickCount?: number; button?: "left" | "right" | "middle" }): Promise<void> {
     const el = await this.resolveTarget(target);
-    const point = await this.scrollAndGetCenter(el);
-    await this.mouse.click(point.x, point.y, options);
+    const coords = await this.scrollAndGetCoordinates(el);
+    await this.dispatchMouseClickOnSession(
+      coords.dispatchSessionId,
+      coords.dispatchPoint.x,
+      coords.dispatchPoint.y,
+      options
+    );
+    this.focusedSessionId = el.cdpSessionId;
+    this.focusedElement = el;
   }
 
   async dblclick(target: string): Promise<void> {
@@ -583,15 +777,25 @@ export class GordianPage {
 
   async hover(target: string): Promise<void> {
     const el = await this.resolveTarget(target);
-    const point = await this.scrollAndGetCenter(el);
-    await this.mouse.move(point.x, point.y);
+    const coords = await this.scrollAndGetCoordinates(el);
+    await this.sendToSession(coords.dispatchSessionId, "Input.dispatchMouseEvent", {
+      type: "mouseMoved",
+      x: coords.dispatchPoint.x,
+      y: coords.dispatchPoint.y
+    });
   }
 
   async scroll(deltaX: number, deltaY: number, target?: string): Promise<void> {
     if (target) {
       const el = await this.resolveTarget(target);
-      const point = await this.scrollAndGetCenter(el);
-      await this.mouse.wheel(deltaX, deltaY, point.x, point.y);
+      const coords = await this.scrollAndGetCoordinates(el);
+      await this.sendToSession(coords.dispatchSessionId, "Input.dispatchMouseEvent", {
+        type: "mouseWheel",
+        x: coords.dispatchPoint.x,
+        y: coords.dispatchPoint.y,
+        deltaX,
+        deltaY
+      });
       return;
     }
     await this.evaluate(
@@ -602,7 +806,7 @@ export class GordianPage {
 
   async focus(target: string): Promise<void> {
     const el = await this.resolveTarget(target);
-    await this.send("DOM.focus", { backendNodeId: el.backendDOMNodeId });
+    await this.focusElement(el);
   }
 
   async press(key: string, target?: string): Promise<void> {
@@ -612,12 +816,55 @@ export class GordianPage {
     await this.keyboard.press(key);
   }
 
+  async type(target: string, text: string): Promise<void> {
+    const el = await this.resolveTarget(target);
+    await this.scrollElementAndAncestorsIntoView(el);
+    await this.focusElement(el);
+    await this.keyboard.type(text);
+  }
+
   async fill(target: string, value: string): Promise<void> {
     const el = await this.resolveTarget(target);
-    await this.scrollAndGetCenter(el);
-    await this.send("DOM.focus", { backendNodeId: el.backendDOMNodeId });
+    await this.scrollElementAndAncestorsIntoView(el);
+    await this.focusElement(el);
 
-    await this.send("Runtime.callFunctionOn", {
+    const inspectRes = await this.sendToSession<{
+      result?: { value?: { isSingleCharInput?: boolean; hasValue?: boolean } };
+    }>(el.cdpSessionId, "Runtime.callFunctionOn", {
+      objectId: el.objectId,
+      returnByValue: true,
+      functionDeclaration: `function() {
+        const isSingleCharInput = this instanceof HTMLInputElement && this.maxLength === 1;
+        const hasValue = typeof this.value === "string" && this.value.length > 0;
+        return { isSingleCharInput, hasValue };
+      }`
+    }).catch(() => undefined);
+
+    const meta = inspectRes?.result?.value;
+    if (meta?.isSingleCharInput && value.length > 0) {
+      if (meta.hasValue) {
+        await this.sendToSession(el.cdpSessionId, "Runtime.callFunctionOn", {
+          objectId: el.objectId,
+          functionDeclaration: `function() {
+            if (typeof this.select === "function") {
+              this.select();
+            } else {
+              const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+              if (setter) setter.call(this, "");
+              else this.value = "";
+            }
+          }`
+        });
+      }
+      if (value.length === 1) {
+        await this.dispatchSingleKey(resolveKeyInput(value), 0, el.cdpSessionId);
+      } else {
+        await this.dispatchPasteText(value, el);
+      }
+      return;
+    }
+
+    await this.sendToSession(el.cdpSessionId, "Runtime.callFunctionOn", {
       objectId: el.objectId,
       functionDeclaration: `function(val) {
         if ("value" in this) {
@@ -630,8 +877,25 @@ export class GordianPage {
         } else if (this.isContentEditable) {
           this.textContent = val;
         }
-        this.dispatchEvent(new Event("input", { bubbles: true }));
-        this.dispatchEvent(new Event("change", { bubbles: true }));
+        let inputEvt;
+        try {
+          inputEvt = new InputEvent("input", {
+            bubbles: true,
+            cancelable: true,
+            inputType: val === "" ? "deleteContentBackward" : "insertText",
+            data: val === "" ? null : val
+          });
+        } catch {
+          inputEvt = new Event("input", { bubbles: true });
+        }
+        this.dispatchEvent(inputEvt);
+        let active = document.activeElement;
+        while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+          active = active.shadowRoot.activeElement;
+        }
+        if (active === this) {
+          this.dispatchEvent(new Event("change", { bubbles: true }));
+        }
       }`,
       arguments: [{ value }]
     });
@@ -647,36 +911,40 @@ export class GordianPage {
       typeof item === "string" ? { value: item, label: item } : item
     );
 
-    const res = await this.send<{ result: { value?: string[] } }>("Runtime.callFunctionOn", {
-      objectId: el.objectId,
-      returnByValue: true,
-      functionDeclaration: `function(specs) {
-        const options = Array.from(this.options || []);
-        const selected = [];
-        for (const opt of options) {
-          opt.selected = false;
-        }
-        for (const spec of specs) {
-          let match = null;
-          if (typeof spec.index === "number") {
-            match = options[spec.index] || null;
-          } else {
-            match = options.find((o) =>
-              (spec.value !== undefined && o.value === spec.value) ||
-              (spec.label !== undefined && o.text.trim() === spec.label)
-            ) || null;
+    const res = await this.sendToSession<{ result: { value?: string[] } }>(
+      el.cdpSessionId,
+      "Runtime.callFunctionOn",
+      {
+        objectId: el.objectId,
+        returnByValue: true,
+        functionDeclaration: `function(specs) {
+          const options = Array.from(this.options || []);
+          const selected = [];
+          for (const opt of options) {
+            opt.selected = false;
           }
-          if (match) {
-            match.selected = true;
-            selected.push(match.value);
+          for (const spec of specs) {
+            let match = null;
+            if (typeof spec.index === "number") {
+              match = options[spec.index] || null;
+            } else {
+              match = options.find((o) =>
+                (spec.value !== undefined && o.value === spec.value) ||
+                (spec.label !== undefined && o.text.trim() === spec.label)
+              ) || null;
+            }
+            if (match) {
+              match.selected = true;
+              selected.push(match.value);
+            }
           }
-        }
-        this.dispatchEvent(new Event("input", { bubbles: true }));
-        this.dispatchEvent(new Event("change", { bubbles: true }));
-        return selected;
-      }`,
-      arguments: [{ value: normalized }]
-    });
+          this.dispatchEvent(new Event("input", { bubbles: true }));
+          this.dispatchEvent(new Event("change", { bubbles: true }));
+          return selected;
+        }`,
+        arguments: [{ value: normalized }]
+      }
+    );
 
     return res.result.value ?? [];
   }
@@ -687,7 +955,8 @@ export class GordianPage {
 
     // AX snapshots for <input type="file"> often point to the inner UA shadow button;
     // unwrap to the owning <input type="file"> element when present.
-    const resolvedInput = await this.send<{ result?: { objectId?: string } }>(
+    const resolvedInput = await this.sendToSession<{ result?: { objectId?: string } }>(
+      el.cdpSessionId,
       "Runtime.callFunctionOn",
       {
         objectId: el.objectId,
@@ -713,13 +982,15 @@ export class GordianPage {
 
     let backendNodeId = el.backendDOMNodeId;
     if (resolvedInput.result?.objectId) {
-      const described = await this.send<{ node: { backendNodeId: number } }>("DOM.describeNode", {
-        objectId: resolvedInput.result.objectId
-      });
+      const described = await this.sendToSession<{ node: { backendNodeId: number } }>(
+        el.cdpSessionId,
+        "DOM.describeNode",
+        { objectId: resolvedInput.result.objectId }
+      );
       backendNodeId = described.node.backendNodeId;
     }
 
-    await this.send("DOM.setFileInputFiles", {
+    await this.sendToSession(el.cdpSessionId, "DOM.setFileInputFiles", {
       backendNodeId,
       files: fileList
     });
@@ -956,10 +1227,160 @@ export class GordianPage {
     }
     try {
       const origin = new URL(url).origin;
-      await this.permissionEngine.applyToOrigin(this.cdp, origin, this.browserContextId);
+      const effectiveContextId =
+        this.browserContextId && this.browserContextId !== "default"
+          ? this.browserContextId
+          : undefined;
+      await this.permissionEngine.applyToOrigin(this.cdp, origin, effectiveContextId);
     } catch {
       // Invalid or non-origin URLs skip origin permission application cleanly.
     }
+  }
+
+  private async dispatchMouseClickOnSession(
+    sessionId: string,
+    x: number,
+    y: number,
+    opts?: { clickCount?: number; button?: "left" | "right" | "middle" }
+  ): Promise<void> {
+    const button = opts?.button ?? "left";
+    const clickCount = opts?.clickCount ?? 1;
+    await this.sendToSession(sessionId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+    for (let i = 1; i <= clickCount; i += 1) {
+      await this.sendToSession(sessionId, "Input.dispatchMouseEvent", {
+        type: "mousePressed",
+        x,
+        y,
+        button,
+        clickCount: i
+      });
+      await this.sendToSession(sessionId, "Input.dispatchMouseEvent", {
+        type: "mouseReleased",
+        x,
+        y,
+        button,
+        clickCount: i
+      });
+    }
+  }
+
+  private async dispatchSingleKey(
+    def: { key: string; code: string; keyCode: number; text?: string },
+    modifiers: number,
+    sessionId: string,
+    command?: string
+  ): Promise<void> {
+    if (def.text && modifiers === 0) {
+      // Use rawKeyDown + char + keyUp so CDP never double-inserts characters on keyDown + char.
+      await this.sendToSession(sessionId, "Input.dispatchKeyEvent", {
+        type: "rawKeyDown",
+        key: def.key,
+        code: def.code,
+        windowsVirtualKeyCode: def.keyCode,
+        modifiers
+      });
+      await this.sendToSession(sessionId, "Input.dispatchKeyEvent", {
+        type: "char",
+        key: def.key,
+        code: def.code,
+        text: def.text,
+        unmodifiedText: def.text,
+        windowsVirtualKeyCode: def.keyCode,
+        modifiers
+      });
+      await this.sendToSession(sessionId, "Input.dispatchKeyEvent", {
+        type: "keyUp",
+        key: def.key,
+        code: def.code,
+        windowsVirtualKeyCode: def.keyCode,
+        modifiers
+      });
+      return;
+    }
+
+    const downParams: Record<string, unknown> = {
+      type: "keyDown",
+      key: def.key,
+      code: def.code,
+      windowsVirtualKeyCode: def.keyCode,
+      modifiers
+    };
+    if (command) {
+      downParams.commands = [command];
+    }
+    await this.sendToSession(sessionId, "Input.dispatchKeyEvent", downParams);
+    await this.sendToSession(sessionId, "Input.dispatchKeyEvent", {
+      type: "keyUp",
+      key: def.key,
+      code: def.code,
+      windowsVirtualKeyCode: def.keyCode,
+      modifiers
+    });
+  }
+
+  private async dispatchPasteText(text: string, targetEl?: ResolvedElement): Promise<void> {
+    const el = targetEl ?? this.focusedElement;
+    const sessionId = el?.cdpSessionId ?? (await this.resolveFocusedSessionId());
+    const pasteFn = `function() {
+      let active = this && this.nodeType === 1 ? this : document.activeElement;
+      while (active) {
+        if (active.shadowRoot && active.shadowRoot.activeElement) {
+          active = active.shadowRoot.activeElement;
+          continue;
+        }
+        try {
+          if (active.tagName === "IFRAME" && active.contentDocument && active.contentDocument.activeElement) {
+            active = active.contentDocument.activeElement;
+            continue;
+          }
+        } catch {}
+        break;
+      }
+      if (!active) return { handled: false, isSingleCharInput: false };
+      const isSingleCharInput = active instanceof HTMLInputElement && active.maxLength === 1;
+      let handled = false;
+      try {
+        const dt = new DataTransfer();
+        dt.setData("text/plain", ${JSON.stringify(text)});
+        const evt = new ClipboardEvent("paste", {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: dt
+        });
+        handled = !active.dispatchEvent(evt);
+      } catch {
+        handled = false;
+      }
+      return { handled, isSingleCharInput };
+    }`;
+
+    const pasteCheck = el
+      ? await this.sendToSession<{
+          result?: { value?: { handled?: boolean; isSingleCharInput?: boolean } };
+        }>(sessionId, "Runtime.callFunctionOn", {
+          objectId: el.objectId,
+          returnByValue: true,
+          functionDeclaration: pasteFn
+        }).catch(() => undefined)
+      : await this.sendToSession<{
+          result?: { value?: { handled?: boolean; isSingleCharInput?: boolean } };
+        }>(sessionId, "Runtime.evaluate", {
+          returnByValue: true,
+          expression: `(${pasteFn})()`
+        }).catch(() => undefined);
+
+    const status = pasteCheck?.result?.value;
+    if (status?.handled) {
+      return;
+    }
+    if (status?.isSingleCharInput && text.length > 1) {
+      for (const ch of text) {
+        const def = ch === "\n" || ch === "\r" ? KEY_MAP.Enter! : resolveKeyInput(ch);
+        await this.dispatchSingleKey(def, 0, sessionId);
+      }
+      return;
+    }
+    await this.sendToSession(sessionId, "Input.insertText", { text });
   }
 
   private async dispatchKeyChord(chord: string): Promise<void> {
@@ -971,6 +1392,7 @@ export class GordianPage {
       return;
     }
 
+    const sessionId = await this.resolveFocusedSessionId();
     const rawMain = parts[parts.length - 1]!;
     const modParts = parts.slice(0, -1).map((m) =>
       m === "ControlOrMeta" ? (process.platform === "darwin" ? "Meta" : "Control") : m
@@ -986,7 +1408,7 @@ export class GordianPage {
 
     for (const mod of modParts) {
       const modDef = resolveKeyInput(mod);
-      await this.send("Input.dispatchKeyEvent", {
+      await this.sendToSession(sessionId, "Input.dispatchKeyEvent", {
         type: "keyDown",
         key: modDef.key,
         code: modDef.code,
@@ -1004,39 +1426,12 @@ export class GordianPage {
       v: "paste",
       z: "undo"
     };
-    const downParams: Record<string, unknown> = {
-      type: "keyDown",
-      key: mainDef.key,
-      code: mainDef.code,
-      windowsVirtualKeyCode: mainDef.keyCode,
-      modifiers
-    };
     const cmd = modifiers === primaryModifier ? editingCommands[mainDef.key.toLowerCase()] : undefined;
-    if (cmd) {
-      downParams.commands = [cmd];
-    }
-    if (mainDef.text && modifiers === 0) {
-      downParams.text = mainDef.text;
-    }
-    await this.send("Input.dispatchKeyEvent", downParams);
-    if (mainDef.text && modifiers === 0) {
-      await this.send("Input.dispatchKeyEvent", {
-        type: "char",
-        text: mainDef.text,
-        modifiers
-      });
-    }
-    await this.send("Input.dispatchKeyEvent", {
-      type: "keyUp",
-      key: mainDef.key,
-      code: mainDef.code,
-      windowsVirtualKeyCode: mainDef.keyCode,
-      modifiers
-    });
+    await this.dispatchSingleKey(mainDef, modifiers, sessionId, cmd);
 
     for (const mod of [...modParts].reverse()) {
       const modDef = resolveKeyInput(mod);
-      await this.send("Input.dispatchKeyEvent", {
+      await this.sendToSession(sessionId, "Input.dispatchKeyEvent", {
         type: "keyUp",
         key: modDef.key,
         code: modDef.code,
@@ -1046,6 +1441,26 @@ export class GordianPage {
     }
   }
 
+  private async focusElement(el: ResolvedElement): Promise<void> {
+    await this.sendToSession(el.cdpSessionId, "DOM.focus", {
+      backendNodeId: el.backendDOMNodeId
+    });
+    await this.sendToSession(el.cdpSessionId, "Runtime.callFunctionOn", {
+      objectId: el.objectId,
+      functionDeclaration: `function() {
+        let active = document.activeElement;
+        while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+          active = active.shadowRoot.activeElement;
+        }
+        if (active !== this && typeof this.focus === "function") {
+          this.focus({ preventScroll: true });
+        }
+      }`
+    }).catch(() => undefined);
+    this.focusedSessionId = el.cdpSessionId;
+    this.focusedElement = el;
+  }
+
   private async resolveTarget(target: string): Promise<ResolvedElement> {
     const refCandidate = normalizeRefToken(target);
     if (refCandidate) {
@@ -1053,84 +1468,543 @@ export class GordianPage {
       if (!refNode || refNode.backendDOMNodeId === undefined) {
         throw new Error(`Unknown snapshot ref "${target}". Run page.snapshot() first.`);
       }
-      const resolved = await this.send<{ object: { objectId?: string } }>("DOM.resolveNode", {
-        backendNodeId: refNode.backendDOMNodeId
-      });
+      const cdpSessionId = await this.getSessionIdForFrame(refNode.frameId);
+      const resolved = await this.sendToSession<{ object: { objectId?: string } }>(
+        cdpSessionId,
+        "DOM.resolveNode",
+        { backendNodeId: refNode.backendDOMNodeId }
+      );
       if (!resolved.object.objectId) {
         throw new Error(`Snapshot ref "${target}" is detached from the DOM.`);
       }
-      return {
+      const out: ResolvedElement = {
         backendDOMNodeId: refNode.backendDOMNodeId,
-        objectId: resolved.object.objectId
+        objectId: resolved.object.objectId,
+        cdpSessionId
       };
+      if (refNode.frameId !== undefined) {
+        out.frameId = refNode.frameId;
+      }
+      return out;
     }
 
-    const evalRes = await this.send<{
-      result?: { objectId?: string };
-      exceptionDetails?: { text?: string };
-    }>("Runtime.evaluate", {
-      expression: buildSelectorLookupExpression(target),
-      returnByValue: false
-    });
+    const checkedSessions = new Set<string>();
+    const lookupInSessions = async (sessions: readonly string[]): Promise<ResolvedElement | undefined> => {
+      for (const sid of sessions) {
+        if (checkedSessions.has(sid)) {
+          continue;
+        }
+        checkedSessions.add(sid);
+        const evalRes = await this.sendToSession<{
+          result?: { objectId?: string };
+          exceptionDetails?: { text?: string };
+        }>(sid, "Runtime.evaluate", {
+          expression: buildSelectorLookupExpression(target),
+          returnByValue: false
+        });
 
-    const objectId = evalRes.result?.objectId;
-    if (!objectId) {
-      throw new Error(`No element matched selector: ${target}`);
-    }
+        const objectId = evalRes.result?.objectId;
+        if (!objectId) {
+          continue;
+        }
 
-    const described = await this.send<{ node: { backendNodeId: number } }>("DOM.describeNode", {
-      objectId
-    });
-    return {
-      backendDOMNodeId: described.node.backendNodeId,
-      objectId
+        const described = await this.sendToSession<{
+          node: { backendNodeId: number; frameId?: string };
+        }>(sid, "DOM.describeNode", { objectId });
+        const out: ResolvedElement = {
+          backendDOMNodeId: described.node.backendNodeId,
+          objectId,
+          cdpSessionId: sid
+        };
+        if (described.node.frameId !== undefined) {
+          out.frameId = described.node.frameId;
+        }
+        return out;
+      }
+      return undefined;
     };
+
+    const initialSessions = [
+      this.sessionId,
+      ...[...this.oopifSessions.values()].map((entry) => entry.sessionId)
+    ];
+    const firstMatch = await lookupInSessions(initialSessions);
+    if (firstMatch) {
+      return firstMatch;
+    }
+
+    await this.refreshFrameMap().catch(() => undefined);
+    const refreshedSessions = [...this.oopifSessions.values()].map((entry) => entry.sessionId);
+    const secondMatch = await lookupInSessions(refreshedSessions);
+    if (secondMatch) {
+      return secondMatch;
+    }
+
+    throw new Error(`No element matched selector: ${target}`);
   }
 
   private async scrollAndGetCenter(el: ResolvedElement): Promise<{ x: number; y: number }> {
+    const coords = await this.scrollAndGetCoordinates(el);
+    return coords.viewportPoint;
+  }
+
+  private async scrollAndGetCoordinates(el: ResolvedElement): Promise<ElementCoordinates> {
+    await this.scrollElementAndAncestorsIntoView(el);
+    let coords = await this.computeElementCoordinates(el);
+
+    if (el.cdpSessionId !== this.sessionId || (el.frameId && el.frameId !== this.mainFrameId)) {
+      const vp = await this.evaluate<{ width: number; height: number }>(() => ({
+        width: window.innerWidth,
+        height: window.innerHeight
+      })).catch(() => undefined);
+      if (vp && vp.width > 0 && vp.height > 0) {
+        const dx =
+          coords.viewportPoint.x < 0 || coords.viewportPoint.x > vp.width
+            ? coords.viewportPoint.x - vp.width / 2
+            : 0;
+        const dy =
+          coords.viewportPoint.y < 0 || coords.viewportPoint.y > vp.height
+            ? coords.viewportPoint.y - vp.height / 2
+            : 0;
+        if (dx !== 0 || dy !== 0) {
+          await this.evaluate(([x, y]: [number, number]) => window.scrollBy(x, y), [dx, dy]);
+          coords = await this.computeElementCoordinates(el);
+        }
+      }
+    }
+    return coords;
+  }
+
+  private async scrollElementAndAncestorsIntoView(el: ResolvedElement): Promise<void> {
+    const resolvedFrameId = await this.ensureElementFrameId(el);
+    if (resolvedFrameId && (!this.mainFrameId || !this.frameMap.has(resolvedFrameId))) {
+      await this.refreshFrameMap().catch(() => undefined);
+    }
+    const frameId = resolvedFrameId ?? this.getSessionRootFrameId(el.cdpSessionId);
+
+    if (frameId && this.mainFrameId && frameId !== this.mainFrameId) {
+      const ancestors = this.getChildFrameChain(frameId);
+      for (const ancestorFrameId of ancestors) {
+        const parentId = this.frameMap.get(ancestorFrameId)?.parentId;
+        const parentSessionId =
+          (parentId ? this.frameMap.get(parentId)?.cdpSessionId : undefined) ?? this.sessionId;
+        try {
+          const owner = await this.sendToSession<{ backendNodeId?: number }>(
+            parentSessionId,
+            "DOM.getFrameOwner",
+            { frameId: ancestorFrameId }
+          );
+          if (owner.backendNodeId !== undefined) {
+            await this.sendToSession(parentSessionId, "DOM.scrollIntoViewIfNeeded", {
+              backendNodeId: owner.backendNodeId
+            });
+          }
+        } catch {
+          // Ignore transient frame owner lookup failures while scrolling ancestors.
+        }
+      }
+    }
+
     try {
-      await this.send("DOM.scrollIntoViewIfNeeded", { backendNodeId: el.backendDOMNodeId });
+      await this.sendToSession(el.cdpSessionId, "DOM.scrollIntoViewIfNeeded", {
+        backendNodeId: el.backendDOMNodeId
+      });
     } catch {
       // Fallback to JS scrollIntoView if layout box is not immediately resolvable.
     }
 
-    const rectRes = await this.send<{
-      result?: { value?: { x: number; y: number; width: number; height: number } };
-    }>("Runtime.callFunctionOn", {
+    await this.sendToSession(el.cdpSessionId, "Runtime.callFunctionOn", {
       objectId: el.objectId,
       returnByValue: true,
       functionDeclaration: `function() {
-        this.scrollIntoView({ block: "center", inline: "center" });
-        const r = this.getBoundingClientRect();
-        return { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height };
+        if (typeof this.scrollIntoView === "function") {
+          this.scrollIntoView({ block: "center", inline: "center" });
+        }
       }`
-    });
-
-    const box = rectRes.result?.value;
-    if (!box || (box.width === 0 && box.height === 0)) {
-      throw new Error("Target element has zero layout bounding box.");
-    }
-    return { x: box.x, y: box.y };
+    }).catch(() => undefined);
   }
 
-  private async resolveIframeFrameId(backendDOMNodeId: number): Promise<string | undefined> {
+  private async computeElementCoordinates(el: ResolvedElement): Promise<ElementCoordinates> {
+    const elFrameId = await this.ensureElementFrameId(el);
+    if (elFrameId && (!this.mainFrameId || !this.frameMap.has(elFrameId))) {
+      await this.refreshFrameMap().catch(() => undefined);
+    }
+
+    let localBox: BoundingBox | undefined;
+    let fromContentQuads = false;
+
     try {
-      const described = await this.send<{ node: { frameId?: string } }>("DOM.describeNode", {
+      const quadsRes = await this.sendToSession<{ quads?: number[][] }>(
+        el.cdpSessionId,
+        "DOM.getContentQuads",
+        { backendNodeId: el.backendDOMNodeId }
+      );
+      localBox = pickQuadBoundingBox(quadsRes.quads);
+      if (localBox) {
+        fromContentQuads = true;
+      }
+    } catch {
+      // Fallback to getBoundingClientRect when DOM.getContentQuads is unavailable.
+    }
+
+    if (!localBox) {
+      const rectRes = await this.sendToSession<{
+        result?: { value?: BoundingBox };
+      }>(el.cdpSessionId, "Runtime.callFunctionOn", {
+        objectId: el.objectId,
+        returnByValue: true,
+        functionDeclaration: `function() {
+          const r = this.getBoundingClientRect();
+          return { x: r.left, y: r.top, width: r.width, height: r.height };
+        }`
+      });
+      localBox = rectRes.result?.value;
+    }
+
+    if (!localBox || (localBox.width === 0 && localBox.height === 0)) {
+      throw new Error("Target element has zero layout bounding box.");
+    }
+
+    const sessionRootFrameId = this.getSessionRootFrameId(el.cdpSessionId, elFrameId);
+    const startFrameId = fromContentQuads ? sessionRootFrameId : (elFrameId ?? sessionRootFrameId);
+    const offset = await this.computeAncestorFrameOffset(startFrameId);
+
+    const box: BoundingBox = {
+      x: localBox.x + offset.x,
+      y: localBox.y + offset.y,
+      width: localBox.width,
+      height: localBox.height
+    };
+    const viewportPoint = {
+      x: box.x + box.width / 2,
+      y: box.y + box.height / 2
+    };
+
+    let dispatchPoint = viewportPoint;
+    if (el.cdpSessionId !== this.sessionId) {
+      const intraOffset = fromContentQuads
+        ? { x: 0, y: 0 }
+        : await this.computeAncestorFrameOffset(startFrameId, sessionRootFrameId);
+      dispatchPoint = {
+        x: localBox.x + intraOffset.x + localBox.width / 2,
+        y: localBox.y + intraOffset.y + localBox.height / 2
+      };
+    }
+
+    return {
+      box,
+      viewportPoint,
+      dispatchSessionId: el.cdpSessionId,
+      dispatchPoint
+    };
+  }
+
+  private async computeAncestorFrameOffset(
+    fromFrameId: string | undefined,
+    stopFrameId: string | undefined = this.mainFrameId
+  ): Promise<{ x: number; y: number }> {
+    let offsetX = 0;
+    let offsetY = 0;
+    let current = fromFrameId;
+    const visited = new Set<string>();
+
+    while (current && stopFrameId && current !== stopFrameId && !visited.has(current)) {
+      visited.add(current);
+      const entry = this.frameMap.get(current);
+      const parentId = entry?.parentId;
+      if (!parentId) {
+        break;
+      }
+      const parentEntry = this.frameMap.get(parentId);
+      const parentSessionId = parentEntry?.cdpSessionId ?? this.sessionId;
+      const parentRootFrameId = parentEntry?.sessionRootFrameId ?? stopFrameId;
+
+      const ownerOffset = await this.readFrameOwnerOffset(parentSessionId, current);
+      if (!ownerOffset) {
+        break;
+      }
+      offsetX += ownerOffset.x;
+      offsetY += ownerOffset.y;
+      current = ownerOffset.relativeToSessionRoot ? parentRootFrameId : parentId;
+    }
+
+    return { x: offsetX, y: offsetY };
+  }
+
+  private async readFrameOwnerOffset(
+    parentSessionId: string,
+    childFrameId: string
+  ): Promise<{ x: number; y: number; relativeToSessionRoot: boolean } | undefined> {
+    try {
+      const owner = await this.sendToSession<{ backendNodeId?: number }>(
+        parentSessionId,
+        "DOM.getFrameOwner",
+        { frameId: childFrameId }
+      );
+      if (owner.backendNodeId === undefined) {
+        return undefined;
+      }
+      try {
+        const boxModel = await this.sendToSession<{ model?: { content?: number[] } }>(
+          parentSessionId,
+          "DOM.getBoxModel",
+          { backendNodeId: owner.backendNodeId }
+        );
+        const content = boxModel.model?.content;
+        if (content && content.length >= 2) {
+          return { x: content[0]!, y: content[1]!, relativeToSessionRoot: true };
+        }
+      } catch {
+        // Fallback to getBoundingClientRect + border/padding if getBoxModel is unavailable.
+      }
+
+      const resolved = await this.sendToSession<{ object?: { objectId?: string } }>(
+        parentSessionId,
+        "DOM.resolveNode",
+        { backendNodeId: owner.backendNodeId }
+      );
+      if (!resolved.object?.objectId) {
+        return undefined;
+      }
+      const rectRes = await this.sendToSession<{
+        result?: { value?: { x: number; y: number } };
+      }>(parentSessionId, "Runtime.callFunctionOn", {
+        objectId: resolved.object.objectId,
+        returnByValue: true,
+        functionDeclaration: `function() {
+          const r = this.getBoundingClientRect();
+          const cs = window.getComputedStyle(this);
+          const bl = Number.parseFloat(cs.borderLeftWidth) || 0;
+          const bt = Number.parseFloat(cs.borderTopWidth) || 0;
+          const pl = Number.parseFloat(cs.paddingLeft) || 0;
+          const pt = Number.parseFloat(cs.paddingTop) || 0;
+          return { x: r.left + bl + pl, y: r.top + bt + pt };
+        }`
+      });
+      const val = rectRes.result?.value;
+      return val ? { x: val.x, y: val.y, relativeToSessionRoot: false } : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private getSessionRootFrameId(cdpSessionId: string, fallbackFrameId?: string): string | undefined {
+    if (cdpSessionId === this.sessionId) {
+      return this.mainFrameId ?? fallbackFrameId;
+    }
+    for (const entry of this.oopifSessions.values()) {
+      if (entry.sessionId === cdpSessionId) {
+        return entry.targetId;
+      }
+    }
+    return fallbackFrameId;
+  }
+
+  private getChildFrameChain(frameId: string): string[] {
+    const chain: string[] = [];
+    const visited = new Set<string>();
+    let cur: string | undefined = frameId;
+    while (cur && cur !== this.mainFrameId && !visited.has(cur)) {
+      visited.add(cur);
+      chain.push(cur);
+      cur = this.frameMap.get(cur)?.parentId;
+    }
+    return chain.reverse();
+  }
+
+  private async ensureElementFrameId(el: ResolvedElement): Promise<string | undefined> {
+    if (el.frameId) {
+      return el.frameId;
+    }
+    try {
+      const described = await this.sendToSession<{ node?: { frameId?: string } }>(
+        el.cdpSessionId,
+        "DOM.describeNode",
+        { backendNodeId: el.backendDOMNodeId }
+      );
+      if (described.node?.frameId) {
+        el.frameId = described.node.frameId;
+      }
+    } catch {
+      // Ignore describeNode failure if element is already resolved without frame metadata.
+    }
+    return el.frameId;
+  }
+
+  private async getSessionIdForFrame(frameId?: string): Promise<string> {
+    if (!frameId) {
+      return this.sessionId;
+    }
+    const existing = this.frameMap.get(frameId);
+    if (existing) {
+      return existing.cdpSessionId;
+    }
+    await this.refreshFrameMap().catch(() => undefined);
+    return this.frameMap.get(frameId)?.cdpSessionId ?? this.sessionId;
+  }
+
+  private async refreshFrameMap(): Promise<void> {
+    const frameRes = await this.send<{ frameTree?: FrameTreeNode }>("Page.getFrameTree");
+    if (!frameRes?.frameTree?.frame) {
+      return;
+    }
+    const { frameTree } = frameRes;
+    const mainFrameId = frameTree.frame.id;
+    this.mainFrameId = mainFrameId;
+    this.frameMap.clear();
+    this.registerFrameTree(frameTree, this.sessionId, mainFrameId, false);
+
+    let targets: TargetInfoEntry[] = [];
+    try {
+      const res = await this.cdp.send<{ targetInfos?: TargetInfoEntry[] }>("Target.getTargets");
+      targets = res.targetInfos ?? [];
+    } catch {
+      return;
+    }
+
+    const iframeTargets = targets.filter((t) => t.type === "iframe" && t.parentFrameId);
+    let added = true;
+    while (added) {
+      added = false;
+      for (const target of iframeTargets) {
+        if (this.frameMap.has(target.targetId)) {
+          continue;
+        }
+        if (!target.parentFrameId || !this.frameMap.has(target.parentFrameId)) {
+          continue;
+        }
+        const sessionId = await this.ensureOopifSession(target.targetId);
+        if (!sessionId) {
+          continue;
+        }
+        added = true;
+        this.frameMap.set(target.targetId, {
+          frameId: target.targetId,
+          parentId: target.parentFrameId,
+          cdpSessionId: sessionId,
+          sessionRootFrameId: target.targetId,
+          isOopif: true
+        });
+        try {
+          const subTree = await this.sendToSession<{ frameTree: FrameTreeNode }>(
+            sessionId,
+            "Page.getFrameTree"
+          );
+          this.registerFrameTree(subTree.frameTree, sessionId, target.targetId, true, target.parentFrameId);
+        } catch {
+          // Keep root OOPIF entry even if child Page.getFrameTree fails.
+        }
+      }
+    }
+  }
+
+  private registerFrameTree(
+    node: FrameTreeNode,
+    cdpSessionId: string,
+    sessionRootFrameId: string,
+    isOopif: boolean,
+    overrideParentId?: string
+  ): void {
+    const parentId = overrideParentId ?? node.frame.parentId;
+    const entry: FrameSessionEntry = {
+      frameId: node.frame.id,
+      cdpSessionId,
+      sessionRootFrameId,
+      isOopif
+    };
+    if (parentId !== undefined) {
+      entry.parentId = parentId;
+    }
+    this.frameMap.set(node.frame.id, entry);
+    for (const child of node.childFrames ?? []) {
+      this.registerFrameTree(child, cdpSessionId, sessionRootFrameId, isOopif);
+    }
+  }
+
+  private async ensureOopifSession(targetId: string): Promise<string | undefined> {
+    const cached = this.oopifSessions.get(targetId);
+    if (cached) {
+      return cached.sessionId;
+    }
+    try {
+      const attached = await this.cdp.send<{ sessionId: string }>("Target.attachToTarget", {
+        targetId,
+        flatten: true
+      });
+      await this.sendToSession(attached.sessionId, "Page.enable");
+      await this.sendToSession(attached.sessionId, "DOM.enable");
+      await this.sendToSession(attached.sessionId, "Accessibility.enable");
+      this.oopifSessions.set(targetId, { targetId, sessionId: attached.sessionId });
+      return attached.sessionId;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async findParentIframeAxNode(
+    entry: FrameSessionEntry,
+    iframeByOwnerKey: ReadonlyMap<string, RawAxNode>,
+    fallbackIframeParent?: RawAxNode
+  ): Promise<RawAxNode | undefined> {
+    if (entry.parentId) {
+      const parentSessionId = this.frameMap.get(entry.parentId)?.cdpSessionId ?? this.sessionId;
+      try {
+        const owner = await this.sendToSession<{ backendNodeId?: number }>(
+          parentSessionId,
+          "DOM.getFrameOwner",
+          { frameId: entry.frameId }
+        );
+        if (owner.backendNodeId !== undefined) {
+          const matched = iframeByOwnerKey.get(`${parentSessionId}:${owner.backendNodeId}`);
+          if (matched) {
+            return matched;
+          }
+        }
+      } catch {
+        // Fallback to first available Iframe node when owner lookup fails.
+      }
+    }
+    return fallbackIframeParent;
+  }
+
+  private async resolveIframeFrameId(
+    backendDOMNodeId: number,
+    cdpSessionId: string = this.sessionId
+  ): Promise<string | undefined> {
+    try {
+      const described = await this.sendToSession<{
+        node: { frameId?: string; contentDocument?: { frameId?: string } };
+      }>(cdpSessionId, "DOM.describeNode", {
         backendNodeId: backendDOMNodeId
       });
-      return described.node.frameId;
+      return described.node.contentDocument?.frameId ?? described.node.frameId;
     } catch {
       return undefined;
     }
   }
 }
 
-function collectFrameIds(node: FrameTreeNode): string[] {
-  const ids = [node.frame.id];
-  for (const child of node.childFrames ?? []) {
-    ids.push(...collectFrameIds(child));
+function pickQuadBoundingBox(quads?: number[][]): BoundingBox | undefined {
+  if (!quads || quads.length === 0) {
+    return undefined;
   }
-  return ids;
+  for (const q of quads) {
+    if (!q || q.length < 8) {
+      continue;
+    }
+    const xs = [q[0]!, q[2]!, q[4]!, q[6]!];
+    const ys = [q[1]!, q[3]!, q[5]!, q[7]!];
+    const minX = Math.min(...xs);
+    const maxX = Math.max(...xs);
+    const minY = Math.min(...ys);
+    const maxY = Math.max(...ys);
+    const width = maxX - minX;
+    const height = maxY - minY;
+    if (width > 0 || height > 0) {
+      return { x: minX, y: minY, width, height };
+    }
+  }
+  return undefined;
 }
 
 function prefixAxSubtree(nodes: readonly RawAxNode[], frameId: string): RawAxNode[] {

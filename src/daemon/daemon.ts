@@ -1,61 +1,68 @@
-import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { closeSync, existsSync, openSync } from "node:fs";
-import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat } from "node:fs/promises";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
 import { WebSocketCdpClient } from "../cdp/client.js";
+import type { DesktopStateRecord } from "../electron/types.js";
 import {
-  resolveChromeLaunchPlan,
-  type ChromeReleaseChannel,
-  type ChromiumLaunchOptions,
-  type DaemonEndpoint
+  buildElectronLaunchArgs,
+  resolveElectronLaunchPlan,
+  type DaemonEndpoint,
+  type ElectronLaunchTarget,
+  type GordianRuntimeChannel
 } from "./types.js";
-
-const execFileAsync = promisify(execFile);
 
 export interface DaemonStateRecord extends DaemonEndpoint {
   executablePath: string;
   headless: boolean;
-  channel: ChromeReleaseChannel;
+  channel: GordianRuntimeChannel;
   startedAt: string;
-  controlSocketPath?: string;
+  controlUrl: string;
+  controlPort: number;
+  cdpPort: number;
+  engine: "electron";
 }
 
 export interface GordianDaemonOptions {
-  /** Base state directory for daemon.json & default profile (default: ~/.gordian). */
+  /** Base state directory for desktop.json, daemon.json & electron-data (default: ~/.gordian). */
   stateDir?: string;
-  /** User data directory passed to Chrome (default: <stateDir>/profiles/default). */
+  /** Optional explicit userDataDir (defaults to <stateDir>/electron-data). */
   userDataDir?: string;
-  /** Explicit Chrome / Chrome for Testing binary path. */
+  /** Explicit Gordian.app or Electron binary path. */
   executablePath?: string;
-  /** Target upstream release channel (default: "chrome-for-testing"). */
-  channel?: ChromeReleaseChannel;
-  /** Run headless (default: false; headful background mode unless explicitly requested). */
+  /** Explicit Electron main entry path when launching raw Electron binary. */
+  electronMainEntry?: string;
+  /** Hide desktop window for automated test runs (default: false). */
   headless?: boolean;
-  /** Remote debugging port (0 lets Chrome bind an ephemeral localhost port). */
+  /** Remote debugging port (0 allocates a free localhost port). */
   remoteDebuggingPort?: number;
-  /** Extra Chrome launch flags. */
+  /** HTTP control API port (0 allocates a free localhost port). */
+  controlPort?: number;
+  /** Extra Electron launch flags. */
   extraArgs?: readonly string[];
-  /** Enable stealth launch flags (default: true). */
-  enableStealthFlags?: boolean;
-  /** Startup timeout in ms (default: 15000). */
+  /** Startup timeout in ms (default: 20000). */
   startupTimeoutMs?: number;
-  /** Detach Chrome process so daemon can outlive short-lived callers (default: false). */
+  /** Detach Electron process so desktop app outlives short-lived CLI calls (default: false). */
   detached?: boolean;
 }
 
 export function getDefaultStateDir(): string {
-  return path.join(os.homedir(), ".gordian");
+  return process.env.GORDIAN_STATE_DIR ?? path.join(os.homedir(), ".gordian");
 }
 
-export function findInstalledChromeExecutable(
-  candidates: readonly string[]
-): string | undefined {
+export function findInstalledElectronTarget(
+  candidates: readonly ElectronLaunchTarget[]
+): ElectronLaunchTarget | undefined {
   for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      return candidate;
+    if (!existsSync(candidate.executablePath)) {
+      continue;
     }
+    if (!candidate.isPackagedApp && candidate.electronMainEntry && !existsSync(candidate.electronMainEntry)) {
+      continue;
+    }
+    return candidate;
   }
   return undefined;
 }
@@ -69,21 +76,47 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
+async function allocateFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      if (!addr || typeof addr === "string") {
+        server.close(() => reject(new Error("Failed to allocate free TCP port")));
+        return;
+      }
+      const port = addr.port;
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+function buildCleanElectronEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  // Never inherit ELECTRON_RUN_AS_NODE; otherwise Electron starts as plain Node instead of Chromium.
+  delete env.ELECTRON_RUN_AS_NODE;
+  return env;
+}
+
 /**
- * Persistent Chrome daemon & CDP WebSocket connection pool.
- * Eliminates per-CLI cold starts and exposes headless/headful switching on the same profile.
+ * Manages connection and lifecycle for the Gordian Electron desktop browser.
+ * Attaches to an already-running Gordian.app instance or spawns Gordian's built-in
+ * Electron/Chromium engine — never launches external Google Chrome.
  */
 export class GordianDaemon {
   readonly stateDir: string;
   readonly stateFilePath: string;
+  readonly desktopFilePath: string;
   private options: GordianDaemonOptions;
-  private process: ChildProcess | undefined;
+  private childProcess: ChildProcess | undefined;
   private state: DaemonStateRecord | undefined;
   private browserClient: WebSocketCdpClient | undefined;
 
   constructor(options: GordianDaemonOptions = {}) {
     this.stateDir = options.stateDir ?? getDefaultStateDir();
     this.stateFilePath = path.join(this.stateDir, "daemon.json");
+    this.desktopFilePath = path.join(this.stateDir, "desktop.json");
     this.options = { ...options };
   }
 
@@ -91,10 +124,6 @@ export class GordianDaemon {
     return this.state;
   }
 
-  /**
-   * Ensure a Chrome daemon is running (attaches to an existing live daemon if present,
-   * otherwise spawns a new one) and returns a warm CDP WebSocket client.
-   */
   async start(): Promise<DaemonStateRecord> {
     if (this.state && isProcessAlive(this.state.pid)) {
       return this.state;
@@ -105,12 +134,9 @@ export class GordianDaemon {
       return existing;
     }
 
-    return this.spawnFreshChrome();
+    return this.spawnElectronBrowser();
   }
 
-  /**
-   * Returns a pooled, connected CDP WebSocket client for the running Chrome daemon.
-   */
   async getClient(): Promise<WebSocketCdpClient> {
     const state = await this.start();
     if (this.browserClient?.isConnected) {
@@ -121,9 +147,40 @@ export class GordianDaemon {
     return this.browserClient;
   }
 
-  /**
-   * Switch between headless and headful modes while retaining the same persistent userDataDir.
-   */
+  async controlRequest<TResult = unknown>(
+    method: "GET" | "POST" | "DELETE",
+    endpoint: string,
+    body?: unknown
+  ): Promise<TResult> {
+    const state = await this.start();
+    const url = new URL(endpoint, state.controlUrl).href;
+    const init: RequestInit = {
+      method,
+      headers: { "content-type": "application/json" }
+    };
+    if (body !== undefined) {
+      init.body = JSON.stringify(body);
+    }
+    const res = await fetch(url, init);
+    const text = await res.text();
+    let parsed: unknown = {};
+    if (text.trim().length > 0) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = { raw: text };
+      }
+    }
+    if (!res.ok) {
+      const msg =
+        typeof (parsed as { error?: unknown })?.error === "string"
+          ? (parsed as { error: string }).error
+          : `Control API ${method} ${endpoint} failed with HTTP ${res.status}`;
+      throw new Error(msg);
+    }
+    return parsed as TResult;
+  }
+
   async setHeadless(headless: boolean): Promise<DaemonStateRecord> {
     if (!this.state) {
       await this.tryAttachExisting();
@@ -133,33 +190,25 @@ export class GordianDaemon {
     }
     await this.stop();
     this.options = { ...this.options, headless };
-    return this.spawnFreshChrome();
+    return this.spawnElectronBrowser();
   }
 
   async stop(): Promise<void> {
-    const child = this.process;
+    const child = this.childProcess;
     const pid = child?.pid ?? this.state?.pid;
-    const exitPromise =
-      child && child.exitCode === null
-        ? new Promise<void>((resolve) => {
-            child.once("exit", () => resolve());
-          })
-        : undefined;
+    const controlUrl = this.state?.controlUrl;
 
     if (this.browserClient) {
-      try {
-        await this.browserClient.send("Browser.close");
-      } catch {
-        // Fallback to process termination if CDP close fails or socket already dropped.
-      }
       await this.browserClient.close().catch(() => undefined);
       this.browserClient = undefined;
     }
 
-    if (exitPromise) {
-      await Promise.race([exitPromise, new Promise((r) => setTimeout(r, 2000))]);
-    } else if (pid !== undefined && isProcessAlive(pid)) {
-      const graceDeadline = Date.now() + 2000;
+    if (controlUrl) {
+      await fetch(`${controlUrl}/v1/app/quit`, { method: "POST" }).catch(() => undefined);
+    }
+
+    if (pid !== undefined && isProcessAlive(pid)) {
+      const graceDeadline = Date.now() + 3000;
       while (Date.now() < graceDeadline && isProcessAlive(pid)) {
         await new Promise((r) => setTimeout(r, 40));
       }
@@ -169,68 +218,72 @@ export class GordianDaemon {
       try {
         process.kill(pid, "SIGTERM");
       } catch {
-        // Ignore ESRCH if process exited concurrently.
+        // Already exited.
       }
-      const deadline = Date.now() + 3000;
-      while (Date.now() < deadline && isProcessAlive(pid)) {
+      const termDeadline = Date.now() + 3000;
+      while (Date.now() < termDeadline && isProcessAlive(pid)) {
         await new Promise((r) => setTimeout(r, 50));
       }
       if (isProcessAlive(pid)) {
         try {
           process.kill(pid, "SIGKILL");
         } catch {
-          // Process already exited.
+          // Already exited.
         }
       }
     }
 
-    const activeDir = this.state?.userDataDir ?? this.options.userDataDir;
-    if (activeDir) {
-      await rm(path.join(activeDir, "DevToolsActivePort"), { force: true }).catch(() => undefined);
-      // If we had to signal Chrome down, wait until SingletonLock clears or no process holds userDataDir.
-      const lockDeadline = Date.now() + 1000;
-      while (Date.now() < lockDeadline && existsSync(path.join(activeDir, "SingletonLock"))) {
-        if (!(await findBrowserPidByUserDataDir(activeDir, 100))) {
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 40));
-      }
-      if (!(await findBrowserPidByUserDataDir(activeDir, 100))) {
-        await rm(path.join(activeDir, "SingletonLock"), { force: true }).catch(() => undefined);
-      }
-    }
-
-    this.process = undefined;
+    this.childProcess = undefined;
     this.state = undefined;
-    await rm(this.stateFilePath, { force: true });
+    await rm(this.desktopFilePath, { force: true }).catch(() => undefined);
+    await rm(this.stateFilePath, { force: true }).catch(() => undefined);
   }
 
   async tryAttachExisting(): Promise<DaemonStateRecord | undefined> {
-    if (!existsSync(this.stateFilePath)) {
+    const candidatePath = existsSync(this.desktopFilePath)
+      ? this.desktopFilePath
+      : existsSync(this.stateFilePath)
+        ? this.stateFilePath
+        : undefined;
+
+    if (!candidatePath) {
       return undefined;
     }
+
     try {
-      const raw = await readFile(this.stateFilePath, "utf8");
-      const record = JSON.parse(raw) as DaemonStateRecord;
-      if (!isProcessAlive(record.pid)) {
-        await rm(this.stateFilePath, { force: true });
+      const raw = await readFile(candidatePath, "utf8");
+      const parsed = JSON.parse(raw) as Partial<DesktopStateRecord & DaemonStateRecord>;
+      if (
+        !parsed.pid ||
+        !parsed.controlUrl ||
+        !parsed.webSocketDebuggerUrl ||
+        !isProcessAlive(parsed.pid)
+      ) {
+        await rm(candidatePath, { force: true }).catch(() => undefined);
         return undefined;
       }
 
-      const client = new WebSocketCdpClient(record.webSocketDebuggerUrl);
-      try {
-        await client.connect();
-        await Promise.race([
-          client.send("Browser.getVersion"),
-          new Promise((_, reject) =>
-            setTimeout(() => reject(new Error("Daemon health probe timed out")), 3000)
-          )
-        ]);
-      } catch (err) {
-        await client.close().catch(() => undefined);
-        throw err;
+      const healthRes = await fetch(`${parsed.controlUrl}/v1/health`, {
+        signal: AbortSignal.timeout(2500)
+      });
+      if (!healthRes.ok) {
+        return undefined;
       }
-      this.browserClient = client;
+
+      const record: DaemonStateRecord = {
+        pid: parsed.pid,
+        webSocketDebuggerUrl: parsed.webSocketDebuggerUrl,
+        userDataDir: parsed.userDataDir ?? path.join(this.stateDir, "electron-data"),
+        executablePath: parsed.executablePath ?? "",
+        headless: Boolean(parsed.headless),
+        channel: "electron-builtin",
+        startedAt: parsed.startedAt ?? new Date().toISOString(),
+        controlUrl: parsed.controlUrl,
+        controlPort: parsed.controlPort ?? Number(new URL(parsed.controlUrl).port),
+        cdpPort: parsed.cdpPort ?? 0,
+        engine: "electron"
+      };
+
       this.state = record;
       return record;
     } catch {
@@ -238,255 +291,137 @@ export class GordianDaemon {
     }
   }
 
-  private async spawnFreshChrome(): Promise<DaemonStateRecord> {
-    const userDataDir =
-      this.options.userDataDir ?? path.join(this.stateDir, "profiles", "default");
+  private async spawnElectronBrowser(): Promise<DaemonStateRecord> {
     await mkdir(this.stateDir, { recursive: true });
-    await mkdir(userDataDir, { recursive: true });
-    // Clear any stale DevToolsActivePort before spawning Chrome so port polling never reads an old endpoint.
-    await rm(path.join(userDataDir, "DevToolsActivePort"), { force: true });
+    await rm(this.desktopFilePath, { force: true }).catch(() => undefined);
+    await rm(this.stateFilePath, { force: true }).catch(() => undefined);
 
-    const headless = this.options.headless ?? false;
-    const launchOptions: ChromiumLaunchOptions = {
-      userDataDir,
-      remoteDebuggingPort: this.options.remoteDebuggingPort ?? 0,
-      headless,
-      enableStealthFlags: this.options.enableStealthFlags ?? true
-    };
-    if (this.options.channel !== undefined) {
-      launchOptions.channel = this.options.channel;
-    }
-    if (this.options.executablePath !== undefined) {
-      launchOptions.executablePath = this.options.executablePath;
-    }
-    if (this.options.extraArgs !== undefined) {
-      launchOptions.extraArgs = this.options.extraArgs;
-    }
+    const cdpPort =
+      this.options.remoteDebuggingPort && this.options.remoteDebuggingPort > 0
+        ? this.options.remoteDebuggingPort
+        : await allocateFreePort();
 
-    const plan = resolveChromeLaunchPlan(launchOptions);
-    const executablePath = findInstalledChromeExecutable(plan.executableCandidates);
-    if (!executablePath) {
+    const plan = resolveElectronLaunchPlan({
+      stateDir: this.stateDir,
+      remoteDebuggingPort: cdpPort,
+      controlPort: this.options.controlPort ?? 0,
+      headless: this.options.headless ?? false,
+      ...(this.options.executablePath !== undefined
+        ? { executablePath: this.options.executablePath }
+        : {}),
+      ...(this.options.electronMainEntry !== undefined
+        ? { electronMainEntry: this.options.electronMainEntry }
+        : {}),
+      ...(this.options.extraArgs !== undefined ? { extraArgs: this.options.extraArgs } : {})
+    });
+
+    const target = findInstalledElectronTarget(plan.executableCandidates);
+    if (!target) {
       throw new Error(
-        `No Chrome / Chrome for Testing executable found. Checked: ${plan.executableCandidates.join(", ")}`
+        `No Gordian Electron binary found. Checked: ${plan.executableCandidates
+          .map((c) => c.executablePath)
+          .join(", ")}. Run \`npm run build\` or package Gordian.app first.`
       );
     }
+
+    const args = buildElectronLaunchArgs(
+      {
+        stateDir: this.stateDir,
+        remoteDebuggingPort: cdpPort,
+        controlPort: this.options.controlPort ?? 0,
+        headless: this.options.headless ?? false,
+        ...(this.options.electronMainEntry !== undefined
+          ? { electronMainEntry: this.options.electronMainEntry }
+          : {}),
+        ...(this.options.extraArgs !== undefined ? { extraArgs: this.options.extraArgs } : {})
+      },
+      target,
+      cdpPort
+    );
 
     const spawnStartedAtMs = Date.now();
-    const startupTimeoutMs = this.options.startupTimeoutMs ?? 15_000;
-    const macAppBundle =
-      process.platform === "darwin" && !headless
-        ? extractMacOsAppBundle(executablePath)
-        : undefined;
+    const detached = this.options.detached ?? false;
+    const logPath = path.join(this.stateDir, "electron.log");
+    const logFd = openSync(logPath, "w");
 
-    let wsUrl: string;
-    let pid: number | undefined;
+    const child = spawn(target.executablePath, args, {
+      stdio: ["ignore", logFd, logFd],
+      detached,
+      env: buildCleanElectronEnv()
+    });
+    closeSync(logFd);
 
-    if (macAppBundle) {
-      // Launch via `open -g -n` on macOS so headful Chrome never activates or steals foreground focus.
-      await execFileAsync("open", ["-g", "-n", "-a", macAppBundle, "--args", ...plan.args]);
-      wsUrl = await waitForDevToolsActivePort(userDataDir, startupTimeoutMs, spawnStartedAtMs);
-      pid = await findBrowserPidByUserDataDir(userDataDir);
-      this.process = undefined;
-    } else {
-      const detached = this.options.detached ?? false;
-      const chromeLogPath = detached ? path.join(this.stateDir, "chrome.log") : undefined;
-      const logFd = chromeLogPath ? openSync(chromeLogPath, "w") : undefined;
-      const child = spawn(executablePath, plan.args, {
-        stdio: logFd !== undefined ? ["ignore", logFd, logFd] : ["ignore", "pipe", "pipe"],
-        detached
-      });
-      if (logFd !== undefined) {
-        closeSync(logFd);
-      }
-      if (detached) {
-        child.unref();
-      }
-      this.process = child;
-      wsUrl = await this.waitForWebSocketUrl(
-        child,
-        userDataDir,
-        startupTimeoutMs,
-        spawnStartedAtMs,
-        chromeLogPath
-      );
-      pid = child.pid;
+    if (detached) {
+      child.unref();
     }
+    this.childProcess = child;
 
-    if (!pid) {
-      throw new Error("Chrome spawned without a valid PID.");
-    }
-
-    const record: DaemonStateRecord = {
-      pid,
-      webSocketDebuggerUrl: wsUrl,
-      userDataDir,
-      executablePath,
-      headless,
-      channel: plan.channel,
-      startedAt: new Date().toISOString()
-    };
-
+    const timeoutMs = this.options.startupTimeoutMs ?? 20_000;
+    const record = await this.waitForDesktopReady(child, spawnStartedAtMs, timeoutMs, logPath);
     this.state = record;
-    await writeFile(this.stateFilePath, JSON.stringify(record, null, 2), "utf8");
 
-    this.browserClient = new WebSocketCdpClient(wsUrl);
+    this.browserClient = new WebSocketCdpClient(record.webSocketDebuggerUrl);
     await this.browserClient.connect();
-
     return record;
   }
 
-  private waitForWebSocketUrl(
+  private async waitForDesktopReady(
     child: ChildProcess,
-    userDataDir: string,
-    timeoutMs: number,
     spawnStartedAtMs: number,
-    chromeLogPath?: string
-  ): Promise<string> {
-    return new Promise((resolve, reject) => {
-      let stderrBuf = "";
-      let settled = false;
+    timeoutMs: number,
+    logPath: string
+  ): Promise<DaemonStateRecord> {
+    const deadline = Date.now() + timeoutMs;
+    let exitedCode: number | null = null;
+    let exitedSignal: NodeJS.Signals | null = null;
+    let hasExited = false;
 
-      const finish = (err?: Error, wsUrl?: string) => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        clearTimeout(timer);
-        clearInterval(activePortPoller);
-        child.stderr?.off("data", onStderr);
-        child.off("exit", onExit);
-        if (err) {
-          reject(err);
-        } else if (wsUrl) {
-          resolve(wsUrl);
-        }
-      };
+    const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+      hasExited = true;
+      exitedCode = code;
+      exitedSignal = signal;
+    };
+    child.once("exit", onExit);
 
-      const onStderr = (chunk: Buffer | string) => {
-        stderrBuf += chunk.toString();
-        const match = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-        if (match?.[1]) {
-          finish(undefined, match[1]);
-        }
-      };
-
-      const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
-        void (async () => {
-          if (chromeLogPath && existsSync(chromeLogPath)) {
-            stderrBuf = await readFile(chromeLogPath, "utf8").catch(() => stderrBuf);
-          }
-          finish(
-            new Error(
-              `Chrome exited before exposing CDP (code=${code}, signal=${signal}): ${stderrBuf.slice(-400)}`
-            )
+    try {
+      while (Date.now() < deadline) {
+        if (hasExited) {
+          const logTail = existsSync(logPath)
+            ? (await readFile(logPath, "utf8").catch(() => "")).slice(-500)
+            : "";
+          throw new Error(
+            `Gordian Electron exited before ready (code=${exitedCode}, signal=${exitedSignal}): ${logTail}`
           );
-        })();
-      };
+        }
 
-      child.stderr?.on("data", onStderr);
-      child.once("exit", onExit);
-
-      // Backup discovery via DevToolsActivePort file (and detached chrome.log) in case stderr buffering delays output.
-      const activePortPath = path.join(userDataDir, "DevToolsActivePort");
-      const activePortPoller = setInterval(async () => {
-        if (chromeLogPath && existsSync(chromeLogPath)) {
+        if (existsSync(this.desktopFilePath)) {
           try {
-            const logText = await readFile(chromeLogPath, "utf8");
-            const match = logText.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-            if (match?.[1]) {
-              finish(undefined, match[1]);
-              return;
+            const info = await stat(this.desktopFilePath);
+            if (info.mtimeMs + 100 >= spawnStartedAtMs) {
+              const attached = await this.tryAttachExisting();
+              if (attached) {
+                return attached;
+              }
             }
           } catch {
-            // Retry on next tick.
+            // Retry until write completes.
           }
         }
-        if (!existsSync(activePortPath)) {
-          return;
-        }
-        try {
-          const info = await stat(activePortPath);
-          if (info.mtimeMs + 50 < spawnStartedAtMs) {
-            return;
-          }
-          const content = await readFile(activePortPath, "utf8");
-          const [portLine, pathLine] = content.trim().split(/\r?\n/);
-          if (portLine && pathLine && /^\d+$/.test(portLine.trim())) {
-            finish(undefined, `ws://127.0.0.1:${portLine.trim()}${pathLine.trim()}`);
-          }
-        } catch {
-          // Retry on next poll interval until file write finishes.
-        }
-      }, 50);
 
-      const timer = setTimeout(async () => {
-        if (chromeLogPath && existsSync(chromeLogPath)) {
-          stderrBuf = await readFile(chromeLogPath, "utf8").catch(() => stderrBuf);
-        }
-        finish(
-          new Error(
-            `Timed out (${timeoutMs}ms) waiting for Chrome DevTools WebSocket URL. Stderr: ${stderrBuf.slice(-400)}`
-          )
-        );
-      }, timeoutMs);
-    });
+        await new Promise((r) => setTimeout(r, 60));
+      }
+
+      const logTail = existsSync(logPath)
+        ? (await readFile(logPath, "utf8").catch(() => "")).slice(-500)
+        : "";
+      throw new Error(`Timed out (${timeoutMs}ms) waiting for Gordian Electron to start. Log: ${logTail}`);
+    } finally {
+      child.off("exit", onExit);
+    }
   }
 }
 
 export function extractMacOsAppBundle(executablePath: string): string | undefined {
   const match = executablePath.match(/^(.*\.app)\/Contents\/MacOS\/[^/]+$/);
   return match?.[1];
-}
-
-async function waitForDevToolsActivePort(
-  userDataDir: string,
-  timeoutMs: number,
-  spawnStartedAtMs: number
-): Promise<string> {
-  const activePortPath = path.join(userDataDir, "DevToolsActivePort");
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (existsSync(activePortPath)) {
-      try {
-        const info = await stat(activePortPath);
-        if (info.mtimeMs + 50 >= spawnStartedAtMs) {
-          const content = await readFile(activePortPath, "utf8");
-          const [portLine, pathLine] = content.trim().split(/\r?\n/);
-          if (portLine && pathLine && /^\d+$/.test(portLine.trim())) {
-            return `ws://127.0.0.1:${portLine.trim()}${pathLine.trim()}`;
-          }
-        }
-      } catch {
-        // Retry until DevToolsActivePort write completes.
-      }
-    }
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  throw new Error(`Timed out (${timeoutMs}ms) waiting for DevToolsActivePort in ${userDataDir}`);
-}
-
-async function findBrowserPidByUserDataDir(
-  userDataDir: string,
-  timeoutMs = 3000
-): Promise<number | undefined> {
-  const marker = `--user-data-dir=${userDataDir}`;
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const { stdout } = await execFileAsync("ps", ["-axo", "pid=,command="], { encoding: "utf8" });
-      for (const line of stdout.split(/\r?\n/)) {
-        if (line.includes(marker) && !line.includes("--type=")) {
-          const pidStr = line.trim().split(/\s+/)[0];
-          const parsed = pidStr ? Number.parseInt(pidStr, 10) : Number.NaN;
-          if (Number.isFinite(parsed) && parsed > 0) {
-            return parsed;
-          }
-        }
-      }
-    } catch {
-      // Retry briefly if process table snapshot is transient.
-    }
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  return undefined;
 }

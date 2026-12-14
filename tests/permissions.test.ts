@@ -2,47 +2,51 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   GORDIAN_BASELINE_FLAGS,
-  CHROME_FOR_TESTING_ENDPOINTS,
-  DEFAULT_CHROME_CHANNEL,
-  MINIMUM_CHROME_MILESTONE,
-  buildChromiumLaunchArgs,
-  resolveChromeLaunchPlan,
+  DEFAULT_RUNTIME_CHANNEL,
+  MINIMUM_CHROMIUM_MILESTONE,
+  buildElectronLaunchArgs,
+  resolveElectronLaunchPlan,
   PermissionPolicyEngine,
   matchOriginPattern,
   type CdpClient
 } from "../src/index.js";
 
-describe("daemon baseline & permission policy", () => {
-  it("targets upstream Chrome / Chrome for Testing with --deny-permission-prompts and CDP args", () => {
-    assert.ok(GORDIAN_BASELINE_FLAGS.includes("--deny-permission-prompts"));
-    assert.equal(DEFAULT_CHROME_CHANNEL, "chrome-for-testing");
-    assert.ok(MINIMUM_CHROME_MILESTONE >= 130);
-    assert.match(CHROME_FOR_TESTING_ENDPOINTS.lastKnownGoodVersions, /chrome-for-testing/);
+describe("electron runtime baseline & permission policy", () => {
+  it("targets built-in Electron Chromium and never references external Google Chrome", () => {
+    assert.ok(GORDIAN_BASELINE_FLAGS.includes("--disable-blink-features=AutomationControlled"));
+    assert.equal(DEFAULT_RUNTIME_CHANNEL, "electron-builtin");
+    assert.ok(MINIMUM_CHROMIUM_MILESTONE >= 130);
 
-    const plan = resolveChromeLaunchPlan(
+    const plan = resolveElectronLaunchPlan(
       {
-        userDataDir: "/tmp/gordian-daemon",
-        remoteDebuggingPort: 9222,
+        stateDir: "/tmp/gordian-electron-test",
+        remoteDebuggingPort: 9333,
         headless: true
       },
       "darwin"
     );
 
-    assert.equal(plan.channel, "chrome-for-testing");
-    assert.ok(plan.executableCandidates[0]?.includes("Google Chrome for Testing"));
-    assert.ok(plan.args.includes("--deny-permission-prompts"));
-    assert.ok(plan.args.includes("--remote-debugging-port=9222"));
-    assert.ok(plan.args.includes("--user-data-dir=/tmp/gordian-daemon"));
-    assert.ok(plan.args.includes("--headless=new"));
-    assert.ok(plan.args.includes("--disable-blink-features=AutomationControlled"));
-    assert.equal(
-      buildChromiumLaunchArgs({ userDataDir: "/tmp/a" }).includes("--headless=new"),
-      false
+    assert.equal(plan.channel, "electron-builtin");
+    assert.ok(plan.executableCandidates.length > 0);
+    for (const candidate of plan.executableCandidates) {
+      assert.equal(
+        candidate.executablePath.toLowerCase().includes("google chrome"),
+        false,
+        `Must never reference external Google Chrome: ${candidate.executablePath}`
+      );
+    }
+
+    assert.ok(plan.args.includes("--state-dir=/tmp/gordian-electron-test"));
+    assert.ok(plan.args.includes("--remote-debugging-port=9333"));
+    assert.ok(plan.args.includes("--headless"));
+
+    const nonHeadlessArgs = buildElectronLaunchArgs(
+      { stateDir: "/tmp/gordian-a", headless: false },
+      { executablePath: "/Applications/Gordian.app/Contents/MacOS/Gordian", isPackagedApp: true },
+      9444
     );
-    assert.equal(
-      buildChromiumLaunchArgs({ userDataDir: "/tmp/a", headless: true }).includes("--headless=new"),
-      true
-    );
+    assert.equal(nonHeadlessArgs.includes("--headless"), false);
+    assert.ok(nonHeadlessArgs.includes("--remote-debugging-port=9444"));
   });
 
   it("matches exact origins and wildcard subdomains accurately", () => {

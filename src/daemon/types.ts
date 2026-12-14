@@ -1,5 +1,9 @@
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
 /**
- * Standard CDP transport interface decoupled from desktop Electron/Mojo IPC.
+ * Standard CDP transport interface.
  * Any WebSocket client or mock transport implementing `send` can drive Gordian.
  */
 export interface CdpClient {
@@ -10,95 +14,123 @@ export interface CdpClient {
   ): Promise<TResult>;
 }
 
-export type ChromeReleaseChannel =
-  | "chrome-for-testing"
-  | "chrome-stable"
-  | "chrome-beta";
+export type GordianRuntimeChannel = "electron-builtin";
 
-/**
- * Upstream Chrome for Testing release metadata endpoints.
- * Gordian tracks standard upstream Chrome / CfT releases and never relies on
- * legacy or custom-patched Chromium source forks.
- */
-export const CHROME_FOR_TESTING_ENDPOINTS = {
-  lastKnownGoodVersions:
-    "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json",
-  knownGoodVersions:
-    "https://googlechromelabs.github.io/chrome-for-testing/known-good-versions-with-downloads.json"
-} as const;
+export const DEFAULT_RUNTIME_CHANNEL: GordianRuntimeChannel = "electron-builtin";
 
-export const DEFAULT_CHROME_CHANNEL: ChromeReleaseChannel = "chrome-for-testing";
+/** Minimum Chromium milestone bundled inside Electron for modern CDP permissions/AX APIs. */
+export const MINIMUM_CHROMIUM_MILESTONE = 130;
 
-/** Minimum Chromium milestone required for modern --headless=new and full CDP permissions/AX APIs. */
-export const MINIMUM_CHROME_MILESTONE = 130;
-
-export interface ChromiumLaunchOptions {
-  /** Target upstream Chrome channel (default: "chrome-for-testing"). */
-  channel?: ChromeReleaseChannel;
-  /** Explicit absolute path to Chrome / Chrome for Testing binary. */
+export interface ElectronLaunchOptions {
+  /** State directory storing desktop.json, profiles.json, and electron-data/. */
+  stateDir: string;
+  /** Explicit absolute path to Gordian.app binary or Electron binary. */
   executablePath?: string;
-  /** User data directory for the standalone daemon process. */
-  userDataDir: string;
-  /** Remote debugging port bound on localhost (0 lets Chromium pick an open port). */
+  /** Explicit path to compiled Electron main entry (when launching raw Electron binary). */
+  electronMainEntry?: string;
+  /** Remote debugging port bound on localhost (0 requests an ephemeral free port). */
   remoteDebuggingPort?: number;
-  /** Run headless (default: false; headful background mode unless explicitly enabled). */
+  /** Local HTTP control API port (0 requests an ephemeral free port). */
+  controlPort?: number;
+  /** Hide desktop window for automated headless test runs (default: false). */
   headless?: boolean;
-  /** Extra Chromium flags appended after Gordian baseline flags. */
+  /** Extra CLI flags appended to Electron launch args. */
   extraArgs?: readonly string[];
-  /** Enable CDP stealth launch flags (default: true). */
-  enableStealthFlags?: boolean;
 }
 
 export interface DaemonEndpoint {
   pid: number;
   webSocketDebuggerUrl: string;
   userDataDir: string;
+  controlUrl?: string;
+  controlPort?: number;
+  cdpPort?: number;
+  engine?: "electron";
 }
 
-export interface ChromeLaunchPlan {
-  channel: ChromeReleaseChannel;
+export interface ElectronLaunchTarget {
+  executablePath: string;
+  /** True when launching the packaged Gordian.app binary (which embeds the main entry). */
+  isPackagedApp: boolean;
+  electronMainEntry?: string;
+}
+
+export interface ElectronLaunchPlan {
+  channel: GordianRuntimeChannel;
   minimumMilestone: number;
-  executableCandidates: readonly string[];
+  executableCandidates: readonly ElectronLaunchTarget[];
   args: string[];
 }
 
-/**
- * Mandatory baseline flags ensuring Chromium never stalls on first-run dialogs
- * or native permission prompts, and exposes standard CDP over WebSocket.
- */
 export const GORDIAN_BASELINE_FLAGS: readonly string[] = [
-  "--deny-permission-prompts",
-  "--no-first-run",
-  "--no-default-browser-check",
+  "--disable-blink-features=AutomationControlled",
   "--disable-background-timer-throttling",
   "--disable-backgrounding-occluded-windows",
-  "--disable-renderer-backgrounding",
-  "--disable-popup-blocking",
-  "--password-store=basic",
-  "--use-mock-keychain"
+  "--disable-renderer-backgrounding"
 ];
 
+export function resolveLocalElectronMainEntry(): string {
+  const thisDir = path.dirname(fileURLToPath(import.meta.url));
+  return path.resolve(thisDir, "..", "electron", "main.js");
+}
+
+export function resolveLocalElectronBinary(): string {
+  const thisDir = path.dirname(fileURLToPath(import.meta.url));
+  const repoRoot = path.resolve(thisDir, "..", "..", "..");
+  return path.join(repoRoot, "node_modules", ".bin", "electron");
+}
+
 /**
- * Build deterministic Chromium launch arguments for an independent daemon.
+ * Resolve Electron executable candidates for Gordian.
+ * Never discovers or invokes external Google Chrome.
  */
-export function buildChromiumLaunchArgs(options: ChromiumLaunchOptions): string[] {
-  const port = options.remoteDebuggingPort ?? 0;
-  const headless = options.headless ?? false;
-  const enableStealth = options.enableStealthFlags ?? true;
+export function getDefaultElectronExecutableCandidates(
+  platform: NodeJS.Platform = process.platform,
+  preferLocal = false
+): ElectronLaunchTarget[] {
+  const localElectronBin = resolveLocalElectronBinary();
+  const localMainEntry = resolveLocalElectronMainEntry();
 
-  const args: string[] = [
-    ...GORDIAN_BASELINE_FLAGS,
-    `--remote-debugging-port=${port}`,
-    `--user-data-dir=${options.userDataDir}`
-  ];
+  const localTarget: ElectronLaunchTarget = {
+    executablePath: localElectronBin,
+    isPackagedApp: false,
+    electronMainEntry: localMainEntry
+  };
 
-  if (headless) {
-    args.push("--headless=new");
+  const packagedTargets: ElectronLaunchTarget[] =
+    platform === "darwin"
+      ? [
+          {
+            executablePath: "/Applications/Gordian.app/Contents/MacOS/Gordian",
+            isPackagedApp: true
+          }
+        ]
+      : [];
+
+  return preferLocal
+    ? [localTarget, ...packagedTargets]
+    : [...packagedTargets, localTarget];
+}
+
+export function buildElectronLaunchArgs(
+  options: ElectronLaunchOptions,
+  target: ElectronLaunchTarget,
+  resolvedCdpPort: number
+): string[] {
+  const args: string[] = [];
+  if (!target.isPackagedApp) {
+    const mainEntry = options.electronMainEntry ?? target.electronMainEntry ?? resolveLocalElectronMainEntry();
+    args.push(mainEntry);
   }
 
-  if (enableStealth) {
-    // Avoids the primary blink AutomationControlled signal without touching private IPC.
-    args.push("--disable-blink-features=AutomationControlled");
+  args.push(
+    `--state-dir=${options.stateDir}`,
+    `--remote-debugging-port=${resolvedCdpPort}`,
+    `--control-port=${options.controlPort ?? 0}`
+  );
+
+  if (options.headless) {
+    args.push("--headless");
   }
 
   if (options.extraArgs && options.extraArgs.length > 0) {
@@ -108,56 +140,36 @@ export function buildChromiumLaunchArgs(options: ChromiumLaunchOptions): string[
   return args;
 }
 
-/**
- * Standard upstream Chrome / Chrome for Testing binary locations by OS.
- */
-export function getDefaultChromeExecutableCandidates(
-  platform: NodeJS.Platform,
-  channel: ChromeReleaseChannel = DEFAULT_CHROME_CHANNEL
-): readonly string[] {
-  if (platform === "darwin") {
-    if (channel === "chrome-beta") {
-      return [
-        "/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta",
-        "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
-      ];
-    }
-    return [
-      "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
-      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-    ];
-  }
-
-  if (platform === "linux") {
-    if (channel === "chrome-beta") {
-      return ["/usr/bin/google-chrome-beta", "/usr/bin/chrome-for-testing"];
-    }
-    return [
-      "/opt/google/chrome-for-testing/chrome",
-      "/usr/bin/google-chrome",
-      "/usr/bin/google-chrome-stable"
-    ];
-  }
-
-  return [];
-}
-
-/**
- * Resolves a complete daemon launch plan targeting upstream modern Chrome / Chrome for Testing.
- */
-export function resolveChromeLaunchPlan(
-  options: ChromiumLaunchOptions,
+export function resolveElectronLaunchPlan(
+  options: ElectronLaunchOptions,
   platform: NodeJS.Platform = process.platform
-): ChromeLaunchPlan {
-  const channel = options.channel ?? DEFAULT_CHROME_CHANNEL;
-  const executableCandidates = options.executablePath
-    ? [options.executablePath]
-    : getDefaultChromeExecutableCandidates(platform, channel);
+): ElectronLaunchPlan {
+  const preferLocal =
+    process.env.GORDIAN_USE_LOCAL_ELECTRON === "1" ||
+    existsSync(resolveLocalElectronBinary());
+
+  const executableCandidates: ElectronLaunchTarget[] = options.executablePath
+    ? [
+        {
+          executablePath: options.executablePath,
+          isPackagedApp: options.executablePath.includes("Gordian.app"),
+          ...(options.electronMainEntry !== undefined
+            ? { electronMainEntry: options.electronMainEntry }
+            : {})
+        }
+      ]
+    : getDefaultElectronExecutableCandidates(platform, preferLocal);
+
+  const primary = executableCandidates[0] ?? {
+    executablePath: resolveLocalElectronBinary(),
+    isPackagedApp: false,
+    electronMainEntry: resolveLocalElectronMainEntry()
+  };
 
   return {
-    channel,
-    minimumMilestone: MINIMUM_CHROME_MILESTONE,
+    channel: DEFAULT_RUNTIME_CHANNEL,
+    minimumMilestone: MINIMUM_CHROMIUM_MILESTONE,
     executableCandidates,
-    args: buildChromiumLaunchArgs(options)
+    args: buildElectronLaunchArgs(options, primary, options.remoteDebuggingPort ?? 9333)
   };
 }

@@ -158,7 +158,7 @@ export class PermissionPolicyEngine {
         origin: normalizedOrigin,
         permissions: grantedNames
       };
-      if (browserContextId !== undefined) {
+      if (browserContextId !== undefined && browserContextId !== "default") {
         grantParams.browserContextId = browserContextId;
       }
       commands.push({
@@ -173,7 +173,7 @@ export class PermissionPolicyEngine {
         permission: { name: toDescriptorName(perm) },
         setting
       };
-      if (browserContextId !== undefined) {
+      if (browserContextId !== undefined && browserContextId !== "default") {
         setParams.browserContextId = browserContextId;
       }
       commands.push({

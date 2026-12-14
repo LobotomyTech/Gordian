@@ -1,10 +1,10 @@
 {
   "name": "@lobotomytech/gordian",
-  "version": "0.3.0",
-  "description": "Agent-native Chromium browser & control runtime with managed permissions, accessibility snapshots, and isolated task contexts.",
+  "version": "0.4.0",
+  "description": "Standalone Electron/Chromium desktop browser with TaskSpace isolation, persistent profiles, and agent CDP/CLI control.",
   "license": "MIT",
   "type": "module",
-  "main": "./dist/src/index.js",
+  "main": "./dist/src/electron/main.js",
   "types": "./dist/src/index.d.ts",
   "bin": {
     "gordian": "./dist/src/cli.js"
@@ -16,23 +16,26 @@
     }
   },
   "scripts": {
-    "clean": "rm -rf dist",
-    "build": "tsc -p tsconfig.json && chmod +x dist/src/cli.js",
+    "clean": "rm -rf dist release",
+    "copy:assets": "mkdir -p dist/src/electron/renderer && cp src/electron/preload.cjs dist/src/electron/preload.cjs && cp -R src/electron/renderer/. dist/src/electron/renderer/",
+    "build": "tsc -p tsconfig.json && npm run copy:assets && chmod +x dist/src/cli.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --test dist/tests/*.test.js"
+    "test": "npm run build && node --test dist/tests/*.test.js",
+    "start:desktop": "npm run build && env -u ELECTRON_RUN_AS_NODE ./node_modules/.bin/electron dist/src/electron/main.js",
+    "package:mac": "node scripts/package-mac.mjs",
+    "install:mac": "node scripts/package-mac.mjs --install"
   },
   "engines": {
     "node": ">=20.0.0"
   },
   "gordian": {
-    "runtimeTarget": "chrome-for-testing",
-    "channel": "Stable",
-    "minimumChromeMilestone": 130,
-    "upstreamManifest": "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json",
-    "customChromiumForkRequired": false
+    "runtimeTarget": "electron-builtin",
+    "minimumChromiumMilestone": 130
   },
   "devDependencies": {
+    "@electron/packager": "^19.0.5",
     "@types/node": "^22.10.0",
+    "electron": "^45.6.2",
     "typescript": "^5.7.2"
   }
 }

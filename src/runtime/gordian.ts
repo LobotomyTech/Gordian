@@ -11,9 +11,9 @@ import {
   type TaskContextLease
 } from "../context/isolation.js";
 import { GordianDaemon, type GordianDaemonOptions } from "../daemon/daemon.js";
+import type { TabInfo, TaskSpaceInfo } from "../electron/types.js";
 import {
   ExtensionManager,
-  buildExtensionPageUrl,
   type ExtensionLoadReport,
   type LoadedExtension
 } from "../extensions/manager.js";
@@ -34,6 +34,9 @@ import { GordianPage } from "./page.js";
 export interface CreateTaskOptions {
   taskId?: string;
   name?: string;
+  profileId?: string;
+  isolated?: boolean;
+  activate?: boolean;
   templateId?: string;
   downloadDir?: string;
   proxyServer?: string;
@@ -58,9 +61,12 @@ export interface GordianRuntimeOptions {
 
 export class TaskSession {
   readonly taskId: string;
+  readonly spaceId: string;
   readonly name: string;
+  readonly profileId: string;
   readonly lease: TaskContextLease;
 
+  private readonly daemon: GordianDaemon;
   private readonly cdp: WebSocketCdpClient;
   private readonly isolation: ContextIsolationManager;
   private readonly permissions: PermissionPolicyEngine;
@@ -68,12 +74,16 @@ export class TaskSession {
   private readonly remoteBaseUrl: string;
   private readonly stealth: StealthProfile | false | undefined;
   private readonly pageMap = new Map<string, GordianPage>();
+  private readonly tabIdByLabel = new Map<string, string>();
   private pageSeq = 0;
 
   constructor(params: {
     taskId: string;
+    spaceId: string;
     name: string;
+    profileId: string;
     lease: TaskContextLease;
+    daemon: GordianDaemon;
     cdp: WebSocketCdpClient;
     isolation: ContextIsolationManager;
     permissions: PermissionPolicyEngine;
@@ -82,8 +92,11 @@ export class TaskSession {
     stealth?: StealthProfile | false;
   }) {
     this.taskId = params.taskId;
+    this.spaceId = params.spaceId;
     this.name = params.name;
+    this.profileId = params.profileId;
     this.lease = params.lease;
+    this.daemon = params.daemon;
     this.cdp = params.cdp;
     this.isolation = params.isolation;
     this.permissions = params.permissions;
@@ -96,24 +109,17 @@ export class TaskSession {
     return this.lease.browserContextId;
   }
 
-  async newPage(initialUrl?: string): Promise<GordianPage> {
-    const created = await this.cdp.send<{ targetId: string }>("Target.createTarget", {
-      url: "about:blank",
-      browserContextId: this.lease.browserContextId,
-      background: true
-    });
-
+  async attachExistingTab(tab: TabInfo): Promise<GordianPage> {
     const attached = await this.cdp.send<{ sessionId: string }>("Target.attachToTarget", {
-      targetId: created.targetId,
+      targetId: tab.targetId,
       flatten: true
     });
 
-    this.pageSeq += 1;
-    const label = `p${this.pageSeq}`;
+    const label = tab.label || `p${++this.pageSeq}`;
     const pageOpts: ConstructorParameters<typeof GordianPage>[0] = {
       cdp: this.cdp,
       sessionId: attached.sessionId,
-      targetId: created.targetId,
+      targetId: tab.targetId,
       browserContextId: this.lease.browserContextId,
       label,
       permissionEngine: this.permissions
@@ -128,6 +134,18 @@ export class TaskSession {
     const page = new GordianPage(pageOpts);
     await page.init();
     this.pageMap.set(label, page);
+    this.tabIdByLabel.set(label, tab.tabId);
+    return page;
+  }
+
+  async newPage(initialUrl?: string): Promise<GordianPage> {
+    const { tab } = await this.daemon.controlRequest<{ tab: TabInfo }>("POST", "/v1/tabs", {
+      spaceId: this.spaceId,
+      url: "about:blank",
+      activate: false
+    });
+
+    const page = await this.attachExistingTab(tab);
 
     if (initialUrl) {
       await page.goto(initialUrl);
@@ -144,51 +162,14 @@ export class TaskSession {
     return [...this.pageMap.values()];
   }
 
-  /**
-   * Open an extension's standalone HTML page (`chrome-extension://<id>/<page>`)
-   * and activate it so `@ref` snapshot/click/fill operate directly on extension UI.
-   */
-  async openExtensionPage(
-    extensionId: string,
-    pagePath = "popup.html"
-  ): Promise<GordianPage> {
-    const url = buildExtensionPageUrl(extensionId, pagePath);
-    const created = await this.cdp.send<{ targetId: string }>("Target.createTarget", {
-      url,
-      background: true
-    });
-    const attached = await this.cdp.send<{ sessionId: string }>("Target.attachToTarget", {
-      targetId: created.targetId,
-      flatten: true
-    });
-
-    this.pageSeq += 1;
-    const label = `ext_${this.pageSeq}`;
-    const page = new GordianPage({
-      cdp: this.cdp,
-      sessionId: attached.sessionId,
-      targetId: created.targetId,
-      browserContextId: "default",
-      label,
-      permissionEngine: this.permissions,
-      stealth: false
-    });
-    await page.init();
-    await page.waitForLoadState();
-    this.pageMap.set(label, page);
-    return page;
+  getTabId(label: string): string | undefined {
+    return this.tabIdByLabel.get(label);
   }
 
-  /**
-   * Inject cookies directly into an active page session via CDP `Network.setCookies`.
-   */
   async injectCookies(page: GordianPage, cookies: readonly SeedCookie[]): Promise<number> {
     return injectCookiesViaCdp(this.cdp, cookies, { sessionId: page.sessionId });
   }
 
-  /**
-   * Inspect current page for genuine CAPTCHA / 2FA gates; routine permission prompts never suspend.
-   */
   async inspectChallenge(page: GordianPage): Promise<ChallengeAssessment> {
     const [url, title, snapshot, indicators] = await Promise.all([
       page.url(),
@@ -220,9 +201,6 @@ export class TaskSession {
     });
   }
 
-  /**
-   * Suspend task only when a genuine human gate exists (or explicit manual handOff is requested).
-   */
   async handOff(page: GordianPage, assessment?: ChallengeAssessment): Promise<TakeoverTicket> {
     const resolvedAssessment = assessment ?? (await this.inspectChallenge(page));
     const effectiveAssessment: ChallengeAssessment = resolvedAssessment.requiresTakeover
@@ -234,7 +212,13 @@ export class TaskSession {
           reason: "Explicit human takeover requested."
         };
 
-    this.isolation.markSuspended(this.taskId);
+    // Bring this TaskSpace directly into human control inside Gordian.app.
+    await this.daemon
+      .controlRequest("POST", `/v1/taskspaces/${encodeURIComponent(this.spaceId)}/ownership`, {
+        ownership: "human"
+      })
+      .catch(() => undefined);
+
     return this.takeover.suspendForTakeover({
       taskId: this.taskId,
       browserContextId: this.lease.browserContextId,
@@ -244,86 +228,43 @@ export class TaskSession {
     });
   }
 
-  async waitForPopup(
-    trigger: () => Promise<void>,
-    timeoutMs = 15_000
-  ): Promise<GordianPage> {
-    const knownTargets = new Set(this.pages().map((p) => p.targetId));
-    const popupPromise = this.cdp.waitForEvent<{
-      targetInfo: {
-        targetId: string;
-        type: string;
-        browserContextId?: string;
-        openerId?: string;
-      };
-    }>(
-      "Target.targetCreated",
-      (params) => {
-        const info = params.targetInfo;
-        return (
-          info?.type === "page" &&
-          !knownTargets.has(info.targetId) &&
-          (info.browserContextId === this.lease.browserContextId ||
-            (info.openerId !== undefined && knownTargets.has(info.openerId)))
-        );
-      },
-      timeoutMs
-    );
-
-    await trigger();
-    const { params } = await popupPromise;
-    const targetId = params.targetInfo.targetId;
-    const attached = await this.cdp.send<{ sessionId: string }>("Target.attachToTarget", {
-      targetId,
-      flatten: true
-    });
-
-    this.pageSeq += 1;
-    const label = `p${this.pageSeq}`;
-    const pageOpts: ConstructorParameters<typeof GordianPage>[0] = {
-      cdp: this.cdp,
-      sessionId: attached.sessionId,
-      targetId,
-      browserContextId: this.lease.browserContextId,
-      label,
-      permissionEngine: this.permissions
-    };
-    if (this.lease.downloadDir !== undefined) {
-      pageOpts.downloadDir = this.lease.downloadDir;
-    }
-    if (this.stealth !== undefined) {
-      pageOpts.stealth = this.stealth;
-    }
-
-    const page = new GordianPage(pageOpts);
-    await page.init();
-    this.pageMap.set(label, page);
-    return page;
-  }
-
-  resume(ticketId: string, note?: string): TakeoverTicket {
+  async resume(ticketId: string, note?: string): Promise<TakeoverTicket> {
     const ticket = this.takeover.resumeTicket(ticketId, note);
-    this.isolation.markResumed(this.taskId);
+    await this.daemon
+      .controlRequest("POST", `/v1/taskspaces/${encodeURIComponent(this.spaceId)}/ownership`, {
+        ownership: "agent"
+      })
+      .catch(() => undefined);
     return ticket;
   }
 
   async waitForTakeover(ticketId: string, timeoutMs?: number): Promise<TakeoverTicket> {
     const ticket = await this.takeover.waitForResolution(ticketId, timeoutMs);
     if (ticket.status === "resumed") {
-      this.isolation.markResumed(this.taskId);
+      await this.daemon
+        .controlRequest("POST", `/v1/taskspaces/${encodeURIComponent(this.spaceId)}/ownership`, {
+          ownership: "agent"
+        })
+        .catch(() => undefined);
     }
     return ticket;
   }
 
-  async finish(): Promise<void> {
+  async finish(options: { keep?: boolean } = {}): Promise<void> {
     this.pageMap.clear();
-    await this.isolation.releaseContext(this.taskId);
+    this.tabIdByLabel.clear();
+    if (!options.keep) {
+      await this.daemon
+        .controlRequest("DELETE", `/v1/taskspaces/${encodeURIComponent(this.spaceId)}`)
+        .catch(() => undefined);
+    }
   }
 }
 
 /**
- * Top-level Gordian SDK entry point combining Daemon, Context Isolation,
- * Permission Matrix, Accessibility Snapshots, and Targeted Takeover.
+ * Top-level Gordian SDK entry point driving the Electron built-in Chromium desktop browser
+ * with TaskSpace isolation, persistent `persist:<profile>` partitions, Permission Matrix,
+ * Accessibility Snapshots, and direct in-app Human Takeover.
  */
 export class GordianRuntime {
   readonly daemon: GordianDaemon;
@@ -337,7 +278,6 @@ export class GordianRuntime {
   private readonly takeoverServerPort: number;
   private readonly takeoverServerHost: string;
   private readonly configuredExtensions: readonly string[];
-  private readonly loadProfileExtensions: boolean;
   private isolation: ContextIsolationManager | undefined;
   private takeoverServer: TakeoverServer | undefined;
   private extensionReport: ExtensionLoadReport = { loaded: [], failed: [] };
@@ -359,7 +299,6 @@ export class GordianRuntime {
     this.takeoverServerPort = options.takeoverServerPort ?? 43110;
     this.takeoverServerHost = options.takeoverServerHost ?? "127.0.0.1";
     this.configuredExtensions = options.extensions ?? [];
-    this.loadProfileExtensions = options.loadProfileExtensions ?? false;
   }
 
   async start(): Promise<void> {
@@ -377,27 +316,13 @@ export class GordianRuntime {
         coordinator: this.takeover,
         getCdpClient: () => this.daemon.getClient(),
         host: this.takeoverServerHost,
-        port: this.takeoverServerPort,
-        onResolve: (ticket) => {
-          this.isolation?.markResumed(ticket.taskId);
-        }
+        port: this.takeoverServerPort
       });
       this.remoteTakeoverBaseUrl = await this.takeoverServer.start();
     }
-    if (!this.extensionsInitialized) {
+    if (!this.extensionsInitialized && this.configuredExtensions.length > 0) {
       this.extensionsInitialized = true;
-      const explicitReport = await this.extensions.loadMany(cdp, this.configuredExtensions);
-      let profileReport: ExtensionLoadReport = { loaded: [], failed: [] };
-      if (this.loadProfileExtensions) {
-        profileReport = await this.extensions.loadFromProfileDir(
-          cdp,
-          path.join(state.userDataDir, "Default")
-        );
-      }
-      this.extensionReport = {
-        loaded: [...explicitReport.loaded, ...profileReport.loaded],
-        failed: [...explicitReport.failed, ...profileReport.failed]
-      };
+      this.extensionReport = await this.extensions.loadMany(cdp, this.configuredExtensions);
     }
   }
 
@@ -421,9 +346,6 @@ export class GordianRuntime {
     return this.extensionReport;
   }
 
-  /**
-   * Register decrypted cookies from an imported profile directory into `ProfileTemplateRegistry`.
-   */
   async registerImportedProfileTemplate(
     profileDir: string,
     templateId: string
@@ -448,29 +370,41 @@ export class GordianRuntime {
     const isolation = this.isolation!;
 
     const taskId = options.taskId ?? `task_${randomUUID().slice(0, 8)}`;
+    const name = options.name ?? taskId;
     const downloadDir =
       options.downloadDir ?? path.join(this.daemon.stateDir, "downloads", taskId);
 
-    const acquireOpts: Parameters<ContextIsolationManager["acquireContext"]>[0] = {
-      taskId,
-      downloadDir
-    };
-    if (options.templateId !== undefined) {
-      acquireOpts.templateId = options.templateId;
-    }
-    if (options.proxyServer !== undefined) {
-      acquireOpts.proxyServer = options.proxyServer;
-    }
+    const created = await this.daemon.controlRequest<{
+      taskSpace: TaskSpaceInfo;
+      tab: TabInfo;
+    }>("POST", "/v1/taskspaces", {
+      name,
+      ...(options.profileId !== undefined ? { profileId: options.profileId } : {}),
+      isolated: options.isolated ?? false,
+      activate: options.activate ?? false,
+      initialUrl: "about:blank"
+    });
 
-    const lease = await isolation.acquireContext(acquireOpts);
+    const lease: TaskContextLease = {
+      taskId,
+      browserContextId: created.taskSpace.partition,
+      downloadDir,
+      createdAt: created.taskSpace.createdAt,
+      status: "active",
+      ...(options.templateId !== undefined ? { templateId: options.templateId } : {})
+    };
+
     const permissionEngine = new PermissionPolicyEngine(
       options.permissionMatrix ?? this.defaultPermissions
     );
 
     const sessionParams: ConstructorParameters<typeof TaskSession>[0] = {
       taskId,
-      name: options.name ?? taskId,
+      spaceId: created.taskSpace.spaceId,
+      name: created.taskSpace.name,
+      profileId: created.taskSpace.profileId,
       lease,
+      daemon: this.daemon,
       cdp,
       isolation,
       permissions: permissionEngine,
@@ -482,6 +416,15 @@ export class GordianRuntime {
     }
 
     const session = new TaskSession(sessionParams);
+    const initialPage = await session.attachExistingTab(created.tab);
+
+    if (options.templateId) {
+      const template = this.registry.get(options.templateId);
+      if (template && template.cookies.length > 0) {
+        await session.injectCookies(initialPage, template.cookies);
+      }
+    }
+
     this.tasks.set(taskId, session);
     return session;
   }

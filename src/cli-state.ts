@@ -1,28 +1,31 @@
-import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { promisify } from "node:util";
 import type { WebSocketCdpClient } from "./cdp/client.js";
 import { injectCookiesViaCdp } from "./context/cookie-import.js";
 import type { SeedCookie } from "./context/isolation.js";
-import { extractMacOsAppBundle, type GordianDaemon } from "./daemon/daemon.js";
+import type { GordianDaemon } from "./daemon/daemon.js";
+import type { TabInfo, TaskSpaceInfo } from "./electron/types.js";
 import { PermissionPolicyEngine } from "./permissions/policy.js";
 import { GordianPage, type PersistedRefEntry } from "./runtime/page.js";
 import { GordianRuntime, type CreateTaskOptions, type TaskSession } from "./runtime/gordian.js";
-import { TakeoverCoordinator, assessHumanChallenge } from "./takeover/protocol.js";
-import { TakeoverServer } from "./takeover/server.js";
 
 export interface CliTabEntry {
+  tabId: string;
   targetId: string;
+  label?: string;
   url?: string;
 }
 
 export interface CliTaskBucket {
+  spaceId: string;
+  profileId: string;
   browserContextId: string;
   activeTargetId?: string | undefined;
+  activeTabId?: string | undefined;
   tabs: CliTabEntry[];
   lastRefs?: PersistedRefEntry[] | undefined;
 }
@@ -109,8 +112,32 @@ function storeFilePath(stateDir: string): string {
   return path.join(stateDir, "cli-tasks.json");
 }
 
-function legacyTabPath(stateDir: string): string {
-  return path.join(stateDir, "cli-tab.json");
+function profileMetaPath(stateDir: string): string {
+  return path.join(stateDir, "profile.json");
+}
+
+export async function loadActiveProfileName(stateDir: string): Promise<string | undefined> {
+  const file = profileMetaPath(stateDir);
+  if (!existsSync(file)) {
+    return undefined;
+  }
+  try {
+    const parsed = JSON.parse(await readFile(file, "utf8")) as { profile?: unknown };
+    return typeof parsed.profile === "string" && parsed.profile.length > 0
+      ? parsed.profile
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function saveActiveProfileName(stateDir: string, profileName: string): Promise<void> {
+  await mkdir(stateDir, { recursive: true });
+  await writeFile(
+    profileMetaPath(stateDir),
+    JSON.stringify({ profile: profileName }, null, 2),
+    "utf8"
+  );
 }
 
 export async function loadCliStore(stateDir: string): Promise<CliStoreState> {
@@ -122,93 +149,82 @@ export async function loadCliStore(stateDir: string): Promise<CliStoreState> {
         return parsed;
       }
     } catch {
-      // Ignore malformed store file and recreate cleanly.
+      // Recreate cleanly on corrupt store.
     }
   }
-
-  // Migrate legacy single-tab state if present.
-  const legacy = legacyTabPath(stateDir);
-  if (existsSync(legacy)) {
-    try {
-      const old = JSON.parse(await readFile(legacy, "utf8")) as {
-        browserContextId: string;
-        targetId: string;
-        url?: string;
-      };
-      if (old.browserContextId && old.targetId) {
-        const entry: CliTabEntry = { targetId: old.targetId };
-        if (old.url !== undefined) entry.url = old.url;
-        return {
-          activeTask: "default",
-          tasks: {
-            default: {
-              browserContextId: old.browserContextId,
-              activeTargetId: old.targetId,
-              tabs: [entry]
-            }
-          }
-        };
-      }
-    } catch {
-      // Ignore invalid legacy tab file.
-    }
-  }
-
   return { activeTask: "default", tasks: {} };
 }
 
 export async function saveCliStore(stateDir: string, store: CliStoreState): Promise<void> {
   await mkdir(stateDir, { recursive: true });
   await writeFile(storeFilePath(stateDir), JSON.stringify(store, null, 2), "utf8");
-
-  const activeBucket = store.tasks[store.activeTask];
-  if (activeBucket?.activeTargetId) {
-    const activeTab = activeBucket.tabs.find((t) => t.targetId === activeBucket.activeTargetId);
-    await writeFile(
-      legacyTabPath(stateDir),
-      JSON.stringify(
-        {
-          browserContextId: activeBucket.browserContextId,
-          targetId: activeBucket.activeTargetId,
-          url: activeTab?.url
-        },
-        null,
-        2
-      ),
-      "utf8"
-    );
-  }
 }
 
 export async function clearCliStore(stateDir: string): Promise<void> {
   await rm(storeFilePath(stateDir), { force: true });
-  await rm(legacyTabPath(stateDir), { force: true });
 }
 
-export async function seedProfileCookiesIntoContext(
-  daemon: GordianDaemon,
-  cdp: WebSocketCdpClient,
-  browserContextId: string
+export async function seedDefaultProfileCookiesIfNeeded(
+  userDataDir: string,
+  cdp: WebSocketCdpClient
 ): Promise<number> {
-  const userDataDir = daemon.currentState?.userDataDir;
-  if (!userDataDir) {
-    return 0;
-  }
   const cookieFile = path.join(userDataDir, "gordian-cookies.json");
   if (!existsSync(cookieFile)) {
     return 0;
   }
-  const cookies = JSON.parse(await readFile(cookieFile, "utf8")) as SeedCookie[];
-  return injectCookiesViaCdp(cdp, cookies, { browserContextId });
+  const raw = await readFile(cookieFile, "utf8");
+  const digest = createHash("sha256").update(raw).digest("hex");
+  const markerPath = path.join(userDataDir, ".gordian-cookies-seeded.json");
+  if (existsSync(markerPath)) {
+    try {
+      const marker = JSON.parse(await readFile(markerPath, "utf8")) as { digest?: string };
+      if (marker.digest === digest) {
+        return 0;
+      }
+    } catch {
+      // Re-seed if marker is malformed.
+    }
+  }
+  const cookies = JSON.parse(raw) as SeedCookie[];
+  const injected = await injectCookiesViaCdp(cdp, cookies);
+  const info = await stat(cookieFile).catch(() => undefined);
+  await writeFile(
+    markerPath,
+    JSON.stringify({ digest, mtimeMs: info?.mtimeMs ?? Date.now(), count: injected }, null, 2),
+    "utf8"
+  );
+  return injected;
+}
+
+export async function ensureCliTaskSpace(options: {
+  daemon: GordianDaemon;
+  taskName: string;
+  profileId?: string;
+  isolated?: boolean;
+  activate?: boolean;
+}): Promise<{ taskSpace: TaskSpaceInfo; tab: TabInfo }> {
+  return options.daemon.controlRequest<{ taskSpace: TaskSpaceInfo; tab: TabInfo }>(
+    "POST",
+    "/v1/taskspaces",
+    {
+      name: options.taskName,
+      ...(options.profileId !== undefined ? { profileId: options.profileId } : {}),
+      isolated: options.isolated ?? false,
+      activate: options.activate ?? true,
+      initialUrl: "about:blank"
+    }
+  );
 }
 
 export async function attachCliPage(options: {
   daemon: GordianDaemon;
   cdp: WebSocketCdpClient;
   taskName?: string;
+  profileId?: string;
   createIfMissing?: boolean;
   isolated?: boolean;
-}): Promise<{ page: GordianPage; taskName: string; store: CliStoreState }> {
+  activate?: boolean;
+}): Promise<{ page: GordianPage; taskName: string; store: CliStoreState; tabId: string }> {
   const store = await loadCliStore(options.daemon.stateDir);
   const taskName = options.taskName ?? store.activeTask ?? "default";
   let bucket = store.tasks[taskName];
@@ -233,11 +249,17 @@ export async function attachCliPage(options: {
       }
       store.activeTask = taskName;
       await saveCliStore(options.daemon.stateDir, store);
-      return { page, taskName, store };
+      return {
+        page,
+        taskName,
+        store,
+        tabId: bucket.activeTabId ?? bucket.tabs[0]?.tabId ?? ""
+      };
     } catch {
-      // Target or context died (e.g., daemon restarted); prune dead targetId.
+      // Target or TaskSpace closed; prune stale entry.
       bucket.tabs = bucket.tabs.filter((t) => t.targetId !== bucket!.activeTargetId);
       bucket.activeTargetId = bucket.tabs[0]?.targetId;
+      bucket.activeTabId = bucket.tabs[0]?.tabId;
     }
   }
 
@@ -245,168 +267,73 @@ export async function attachCliPage(options: {
     throw new Error(`No active CLI page for task "${taskName}". Run \`gordian open <url>\` first.`);
   }
 
-  let browserContextId = bucket?.browserContextId;
-  if (!bucket || !browserContextId || !(await isContextValid(options.cdp, browserContextId))) {
-    const ctx = await options.cdp.send<{ browserContextId: string }>(
-      "Target.createBrowserContext",
-      { disposeOnDetach: false }
-    );
-    browserContextId = ctx.browserContextId;
-    if (!options.isolated) {
-      await seedProfileCookiesIntoContext(options.daemon, options.cdp, browserContextId);
-    }
-    bucket = { browserContextId, tabs: [] };
-    store.tasks[taskName] = bucket;
-  }
-
-  const target = await options.cdp.send<{ targetId: string }>("Target.createTarget", {
-    url: "about:blank",
-    browserContextId,
-    background: true
+  const created = await ensureCliTaskSpace({
+    daemon: options.daemon,
+    taskName,
+    ...(options.profileId !== undefined ? { profileId: options.profileId } : {}),
+    isolated: options.isolated ?? false,
+    activate: options.activate ?? true
   });
+
+  const { taskSpace, tab } = created;
   const attached = await options.cdp.send<{ sessionId: string }>("Target.attachToTarget", {
-    targetId: target.targetId,
+    targetId: tab.targetId,
     flatten: true
   });
 
-  bucket.tabs.push({ targetId: target.targetId });
-  bucket.activeTargetId = target.targetId;
+  bucket = {
+    spaceId: taskSpace.spaceId,
+    profileId: taskSpace.profileId,
+    browserContextId: taskSpace.partition,
+    activeTargetId: tab.targetId,
+    activeTabId: tab.tabId,
+    tabs: [{ tabId: tab.tabId, targetId: tab.targetId, label: tab.label, url: tab.url }]
+  };
+  store.tasks[taskName] = bucket;
   store.activeTask = taskName;
   await saveCliStore(options.daemon.stateDir, store);
 
   const page = new GordianPage({
     cdp: options.cdp,
     sessionId: attached.sessionId,
-    targetId: target.targetId,
-    browserContextId,
+    targetId: tab.targetId,
+    browserContextId: taskSpace.partition,
     label: taskName,
     permissionEngine: new PermissionPolicyEngine()
   });
   await page.init();
-  return { page, taskName, store };
-}
-
-async function isContextValid(cdp: WebSocketCdpClient, browserContextId: string): Promise<boolean> {
-  if (browserContextId === "default") {
-    return true;
-  }
-  try {
-    const res = await cdp.send<{ browserContextIds?: string[] }>("Target.getBrowserContexts");
-    return (res.browserContextIds ?? []).includes(browserContextId);
-  } catch {
-    return false;
-  }
+  return { page, taskName, store, tabId: tab.tabId };
 }
 
 export async function runCliHandoff(options: {
   daemon: GordianDaemon;
-  cdp: WebSocketCdpClient;
   taskName?: string;
-  headful: boolean;
-  wait: boolean;
-  port: number;
-  host: string;
-  ttlSeconds: number;
 }): Promise<number> {
-  if (options.headful) {
-    const currentStore = await loadCliStore(options.daemon.stateDir);
-    const activeTaskName = options.taskName ?? currentStore.activeTask ?? "default";
-    const activeTab = currentStore.tasks[activeTaskName]?.tabs.find(
-      (t) => t.targetId === currentStore.tasks[activeTaskName]?.activeTargetId
-    );
-    await options.cdp.close().catch(() => undefined);
-    await options.daemon.setHeadless(false);
-    await clearCliStore(options.daemon.stateDir);
-    const freshCdp = await options.daemon.getClient();
-    const { page } = await attachCliPage({
-      daemon: options.daemon,
-      cdp: freshCdp,
-      taskName: activeTaskName,
-      createIfMissing: true
-    });
-    if (activeTab?.url && activeTab.url !== "about:blank") {
-      await page.goto(activeTab.url);
-    }
-    // Explicit foreground takeover requested via `handoff --headful`.
-    await freshCdp.send("Target.activateTarget", { targetId: page.targetId }).catch(() => undefined);
-    if (process.platform === "darwin" && options.daemon.currentState?.executablePath) {
-      const bundle = extractMacOsAppBundle(options.daemon.currentState.executablePath);
-      if (bundle) {
-        await promisify(execFile)("open", ["-a", bundle]).catch(() => undefined);
-      }
-    }
-    console.log(
-      JSON.stringify(
-        {
-          mode: "headful",
-          task: activeTaskName,
-          url: await page.url(),
-          message: "Switched daemon to headful Chrome window. Complete 2FA/CAPTCHA in Chrome, then run `gordian daemon headless` when done."
-        },
-        null,
-        2
-      )
-    );
-    await freshCdp.close();
-    return 0;
-  }
+  const store = await loadCliStore(options.daemon.stateDir);
+  const activeTask = options.taskName ?? store.activeTask ?? "default";
+  const bucket = store.tasks[activeTask];
+  const spaceRef = bucket?.spaceId ?? activeTask;
 
-  const { page, taskName } = await attachCliPage({
-    daemon: options.daemon,
-    cdp: options.cdp,
-    ...(options.taskName !== undefined ? { taskName: options.taskName } : {}),
-    createIfMissing: false
-  });
+  const { taskSpace } = await options.daemon.controlRequest<{ taskSpace: TaskSpaceInfo }>(
+    "POST",
+    `/v1/taskspaces/${encodeURIComponent(spaceRef)}/ownership`,
+    { ownership: "human" }
+  );
 
-  const [url, title, snap] = await Promise.all([page.url(), page.title(), page.snapshot()]);
-  const detected = assessHumanChallenge({
-    url,
-    title,
-    textExcerpt: snap.formatText()
-  });
+  await options.daemon.controlRequest("POST", "/v1/window/focus");
 
-  const assessment = detected.requiresTakeover
-    ? detected
-    : {
-        requiresTakeover: true,
-        gateType: "manual_login" as const,
-        matchedSignals: ["cli_handoff"],
-        reason: "Manual human takeover requested via CLI."
-      };
-
-  const coordinator = new TakeoverCoordinator();
-  const server = new TakeoverServer({
-    coordinator,
-    getCdpClient: async () => options.cdp,
-    host: options.host,
-    port: options.port
-  });
-  const baseUrl = await server.start();
-  const ticket = coordinator.suspendForTakeover({
-    taskId: taskName,
-    browserContextId: page.browserContextId,
-    targetId: page.targetId,
-    assessment,
-    remoteBaseUrl: baseUrl,
-    ttlSeconds: options.ttlSeconds
-  });
-
-  console.log(JSON.stringify({ ...ticket, url }, null, 2));
-
-  if (!options.wait) {
-    console.error("Note: pass `--wait` to keep the live takeover server open until resolved.");
-    await server.stop();
-    return 0;
-  }
-
-  console.error(`Takeover console ready: ${ticket.takeoverEndpoint}`);
-  try {
-    const resolved = await coordinator.waitForResolution(ticket.ticketId);
-    console.log(JSON.stringify({ resolved }, null, 2));
-    return resolved.status === "resumed" ? 0 : 1;
-  } finally {
-    await server.stop();
-  }
+  console.log(
+    JSON.stringify(
+      {
+        mode: "in-app-takeover",
+        taskSpace,
+        message: `TaskSpace "${taskSpace.name}" focused inside Gordian.app for human interaction. Cookies persist in ${taskSpace.partition}.`
+      },
+      null,
+      2
+    )
+  );
+  return 0;
 }
 
 export async function runCliNodeScript(options: {
@@ -421,21 +348,12 @@ export async function runCliNodeScript(options: {
   await runtime.start();
 
   const createdTasks: TaskSession[] = [];
-  const hasProfileTemplate = runtime.registry.get("profile") !== undefined;
 
   const taskSpace = async (nameOrOpts?: string | CreateTaskOptions): Promise<TaskSession> => {
     const opts: CreateTaskOptions =
       typeof nameOrOpts === "string"
-        ? {
-            name: nameOrOpts,
-            ...(hasProfileTemplate ? { templateId: "profile" } : {})
-          }
-        : {
-            ...(hasProfileTemplate && nameOrOpts?.templateId === undefined
-              ? { templateId: "profile" }
-              : {}),
-            ...nameOrOpts
-          };
+        ? { name: nameOrOpts, activate: true }
+        : { activate: true, ...nameOrOpts };
     const session = await runtime.createTask(opts);
     createdTasks.push(session);
     return session;
