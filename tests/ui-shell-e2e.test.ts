@@ -1,6 +1,6 @@
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -18,6 +18,11 @@ const WAIT_TIMEOUT_MS = 10_000;
 const POLL_INTERVAL_MS = 80;
 /** How long the bubble gets to (wrongly) appear for an agent-owned tab. */
 const NO_BUBBLE_GRACE_MS = 800;
+/** Sign-in fixture credentials; distinctive so any leak into logs or history is easy to spot. */
+const TEST_USERNAME = "gordian-tester-41";
+const TEST_PASSWORD = "Pw-never-logged-9317";
+const BASIC_AUTH_HEADER = `Basic ${Buffer.from(`${TEST_USERNAME}:${TEST_PASSWORD}`).toString("base64")}`;
+const KEY_CODES: Record<string, number> = { Enter: 13, Escape: 27 };
 
 type StateWithApprovals = BrowserStateSnapshot & { pendingApprovals?: PendingApproval[] };
 interface CdpTarget {
@@ -83,9 +88,45 @@ describe("Chrome-style browser frame", () => {
   const shell = () => connect((t) => t.url.endsWith("/renderer/index.html"));
   const overlay = () => connect((t) => t.url.endsWith("/renderer/overlay.html"));
 
+  /** Opens an ordinary tab for the person, focused, and returns a CDP session on its loaded page. */
+  async function openHumanPage(pathAndQuery: string): Promise<{ tab: TabInfo; page: WebSocketCdpClient }> {
+    const { tab } = await control<{ tab: TabInfo }>("POST", "/v1/tabs", { url: `${baseUrl}${pathAndQuery}`, activate: true });
+    const page = await connect((t) => t.id === tab.targetId);
+    await waitFor("page to finish loading", () => evaluate<boolean>(page, `document.readyState === "complete"`));
+    return { tab, page };
+  }
+
+  /** Text of the page dialog (message or sign-in) once it is on screen. */
+  const pageDialogText = (client: WebSocketCdpClient, contains: string) =>
+    waitFor(`page dialog showing "${contains}"`, () =>
+      evaluate<string | false>(client, `(() => {
+        const panel = document.querySelector(".panel.dialog");
+        return panel && !panel.hidden && panel.innerText.includes(${JSON.stringify(contains)}) ? panel.innerText : false;
+      })()`)
+    );
+
+  async function press(client: WebSocketCdpClient, key: string): Promise<void> {
+    const code = KEY_CODES[key];
+    const text = key === "Enter" ? "\r" : undefined;
+    await client.send("Input.dispatchKeyEvent", {
+      type: "keyDown", key, code: key, windowsVirtualKeyCode: code, ...(text ? { text } : {})
+    });
+    await client.send("Input.dispatchKeyEvent", { type: "keyUp", key, code: key, windowsVirtualKeyCode: code });
+  }
+
   before(async () => {
     stateDir = await mkdtemp(path.join(os.tmpdir(), "gordian-ui-shell-e2e-"));
     server = http.createServer((req, res) => {
+      if (req.url === "/basic") {
+        if (req.headers.authorization !== BASIC_AUTH_HEADER) {
+          res.writeHead(401, { "www-authenticate": 'Basic realm="Shell test"', "content-type": "text/plain" });
+          res.end("sign in required");
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end("<!doctype html><title>Members</title><p id=\"status\">authorised</p>");
+        return;
+      }
       const title = req.url?.startsWith("/agent") ? "Agent Fare Page" : "Shell Test Page";
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       res.end(`<!doctype html><html><head><title>${title}</title></head><body><h1>${title}</h1></body></html>`);
@@ -204,6 +245,100 @@ describe("Chrome-style browser frame", () => {
     const after = await state();
     assert.equal(after.pendingApprovals?.some((a) => a.tabId === tab.tabId), false);
     await control("DELETE", "/v1/taskspaces/Inbox%20cleanup");
+  });
+
+  it("shows a page message for the person's tab and lets the page continue after OK", async () => {
+    const overlayClient = await overlay();
+    const { tab, page } = await openHumanPage("/?dialog=alert");
+    // Deferred: alert() blocks the page until it is answered.
+    await evaluate(page, `void setTimeout(() => { alert("hi"); window.__after = "continued"; }, 0)`);
+
+    const text = await pageDialogText(overlayClient, "hi");
+    assert.match(text, /says/);
+    assert.doesNotMatch(withoutTestSite(text), LEAK_PATTERN);
+    assert.equal(await evaluate<number>(overlayClient, `document.querySelectorAll('.panel.dialog [data-decision="deny"]').length`), 0);
+
+    // Another tab hides the message; coming back shows it again, still unanswered.
+    const other = (await state()).visibleTabs.find((t) => t.tabId !== tab.tabId && t.spaceId === null);
+    assert.ok(other);
+    await control("POST", `/v1/tabs/${other.tabId}/activate`);
+    await waitFor("dialog to hide on another tab", () => evaluate<boolean>(overlayClient, `document.getElementById("panel").hidden`));
+    await control("POST", `/v1/tabs/${tab.tabId}/activate`);
+    await pageDialogText(overlayClient, "hi");
+    await evaluate(overlayClient, `document.querySelector('.panel.dialog [data-decision="allow"]').click()`);
+    await waitFor("page to continue", () => evaluate<boolean>(page, `window.__after === "continued"`));
+    await waitFor("dialog to close", () => evaluate<boolean>(overlayClient, `document.getElementById("panel").hidden`));
+  });
+
+  it("answers confirm with Esc (Cancel) and prompt with Enter (OK)", async () => {
+    const overlayClient = await overlay();
+    const { page } = await openHumanPage("/?dialog=confirm");
+    await evaluate(page, `void setTimeout(() => { window.__confirm = confirm("Delete the draft?"); }, 0)`);
+    await pageDialogText(overlayClient, "Delete the draft?");
+    await press(overlayClient, "Escape");
+    await waitFor("confirm to return false", () => evaluate<boolean>(page, `window.__confirm === false`));
+
+    // Electron blocks prompt() in the top frame; a same-origin frame's prompt reaches the browser.
+    await evaluate(page, `(() => {
+      const frame = document.createElement("iframe");
+      frame.src = "/?frame";
+      frame.onload = () => setTimeout(() => { window.__prompt = frame.contentWindow.prompt("Your name?", "Ada"); }, 0);
+      document.body.append(frame);
+    })()`);
+    await pageDialogText(overlayClient, "Your name?");
+    assert.equal(await evaluate<string>(overlayClient, `document.querySelector(".dialog-input").value`), "Ada");
+    await evaluate(overlayClient, `(() => { const input = document.querySelector(".dialog-input"); input.value = "Grace"; input.focus(); })()`);
+    await press(overlayClient, "Enter");
+    await waitFor("prompt to return the typed answer", () => evaluate<boolean>(page, `window.__prompt === "Grace"`));
+  });
+
+  it("signs in through the sheet without keeping the credentials anywhere", async () => {
+    const overlayClient = await overlay();
+    const { page } = await openHumanPage("/?signin");
+    await evaluate(page, `void setTimeout(() => { location.href = "/basic"; }, 0)`);
+
+    const text = await pageDialogText(overlayClient, "Sign in");
+    assert.match(text, /Username/);
+    assert.match(text, /Password/);
+    await evaluate(overlayClient, `(() => {
+      const [user, pass] = document.querySelectorAll(".panel.dialog input");
+      user.value = ${JSON.stringify(TEST_USERNAME)};
+      user.dispatchEvent(new Event("input"));
+      pass.value = ${JSON.stringify(TEST_PASSWORD)};
+      document.querySelector('.panel.dialog [data-decision="allow"]').click();
+    })()`);
+    await waitFor("site to accept the sign-in", () =>
+      evaluate<boolean>(page, `document.getElementById("status")?.textContent === "authorised"`)
+    );
+
+    const history = JSON.stringify(await control("GET", "/v1/approvals/history?limit=200"));
+    assert.match(history, /basic-auth/);
+    const log = await readFile(path.join(stateDir, "electron.log"), "utf8");
+    for (const secret of [TEST_USERNAME, TEST_PASSWORD]) {
+      assert.equal(history.includes(secret), false, "credentials must not reach approval history");
+      assert.equal(log.includes(secret), false, "credentials must not reach the app log");
+    }
+    assert.equal(await evaluate<number>(overlayClient, `document.querySelectorAll(".panel input").length`), 0);
+  });
+
+  it("leaves page messages in agent-owned tabs to the agent", async () => {
+    const overlayClient = await overlay();
+    const { tab } = await control<{ tab: TabInfo }>("POST", "/v1/taskspaces", {
+      name: "Reply drafts",
+      initialUrl: `${baseUrl}/agent?task=drafts`
+    });
+    await control("POST", `/v1/tabs/${tab.tabId}/activate`);
+    const page = await connect((t) => t.id === tab.targetId);
+    await waitFor("agent page to load", () => evaluate<boolean>(page, `document.readyState === "complete"`));
+    await evaluate(page, `void setTimeout(() => alert("agent only"), 0)`);
+
+    const pending = await waitFor("agent page message to wait for the agent", async () =>
+      (await state()).pendingApprovals?.find((a) => a.tabId === tab.tabId && a.kind === "dialog")
+    );
+    await new Promise((r) => setTimeout(r, NO_BUBBLE_GRACE_MS));
+    assert.equal(await evaluate<boolean>(overlayClient, `document.getElementById("panel").hidden`), true);
+    await control("POST", `/v1/approvals/${pending.id}/resolve`, { decision: "allow" });
+    await control("DELETE", "/v1/taskspaces/Reply%20drafts");
   });
 
   it("forgets tabs closed directly through CDP so later closes keep working", async () => {

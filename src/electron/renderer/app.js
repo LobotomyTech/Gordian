@@ -18,6 +18,8 @@
   );
 
   const NEWTAB_URL = "gordian://newtab";
+  /** Requests shown as a dialog over the page (like Chrome's page messages and sign-in) instead of a bubble. */
+  const PAGE_DIALOG_KINDS = new Set(["dialog", "basic-auth"]);
   const byId = (id) => document.getElementById(id);
   const tabsEl = byId("tabs");
   const btnBack = byId("btn-back");
@@ -89,15 +91,20 @@
 
   function syncApprovalBubble() {
     const approval = approvalForActiveTab();
-    siteInfo.classList.toggle("attention", Boolean(approval));
-    if (approval) siteInfo.title = approval.title;
+    const asDialog = Boolean(approval && PAGE_DIALOG_KINDS.has(approval.kind));
+    siteInfo.classList.toggle("attention", Boolean(approval) && !asDialog);
+    if (approval && !asDialog) siteInfo.title = approval.title;
     if (overlay && overlay.kind !== "approval") return;
     if (!approval || dismissedApprovals.has(approval.id)) {
       if (overlay) void api.closeOverlay("approval");
       return;
     }
     if (overlay && overlay.approvalId === approval.id) return;
-    openOverlay({ kind: "approval", anchor: anchorOf(siteInfo), approvalId: approval.id });
+    openOverlay(
+      asDialog
+        ? { kind: "approval", anchor: anchorOf(document.querySelector(".frame")), approvalId: approval.id, placement: "page" }
+        : { kind: "approval", anchor: anchorOf(siteInfo), approvalId: approval.id, placement: "anchor" }
+    );
   }
 
   function openOverlay(request) {
@@ -117,9 +124,12 @@
     const previous = overlay;
     overlay = current;
     // Closing the bubble while still on its tab means "not now"; switching tabs does not.
+    // Page dialogs can only be answered, never set aside.
     if (previous && previous.kind === "approval" && !current) {
       const approval = approvalForActiveTab();
-      if (approval && approval.id === previous.approvalId) dismissedApprovals.add(approval.id);
+      if (approval && approval.id === previous.approvalId && !PAGE_DIALOG_KINDS.has(approval.kind)) {
+        dismissedApprovals.add(approval.id);
+      }
     }
     btnAvatar.classList.toggle("open", Boolean(current && current.kind === "profile"));
     btnExtensions.classList.toggle("open", Boolean(current && current.kind === "extensions"));

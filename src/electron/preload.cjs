@@ -28,7 +28,8 @@ contextBridge.exposeInMainWorld("gordian", {
   closeTaskSpace: (spaceId) => ipcRenderer.invoke("gordian:taskspace:close", spaceId),
   setTaskOwnership: (spaceId, ownership) =>
     ipcRenderer.invoke("gordian:taskspace:ownership", spaceId, ownership),
-  resolveApproval: (id, decision) => ipcRenderer.invoke("gordian:approval:resolve", id, decision),
+  resolveApproval: (id, decision, answer) =>
+    ipcRenderer.invoke("gordian:approval:resolve", id, decision, answer),
 
   showToolbarMenu: (point) => ipcRenderer.invoke("gordian:shell:toolbar-menu", point),
   showGroupMenu: (spaceId, point) => ipcRenderer.invoke("gordian:shell:group-menu", spaceId, point),

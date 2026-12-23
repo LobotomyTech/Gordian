@@ -285,3 +285,97 @@ body {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+
+.btn-primary {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.btn-primary:hover {
+  filter: brightness(1.06);
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  filter: none;
+}
+
+/* ---------- Page dialogs (page messages, sign-in) ---------- */
+
+.panel.dialog {
+  top: 6px;
+  left: 12px;
+  width: 448px;
+  min-width: 0;
+  padding: 20px 20px 16px;
+}
+
+.dialog-form {
+  display: flex;
+  flex-direction: column;
+}
+
+.dialog-title {
+  font-size: 15px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.dialog-message {
+  margin-top: 10px;
+  max-height: 240px;
+  overflow-y: auto;
+  font-size: 13px;
+  line-height: 19px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.dialog-message:empty {
+  display: none;
+}
+
+.dialog-sub {
+  margin-top: 4px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.dialog-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 14px;
+}
+
+.dialog-label {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.field {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--toolbar-border);
+  background: var(--popup);
+  color: var(--text);
+  font: 14px var(--font);
+  outline: none;
+  user-select: text;
+}
+
+.field:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.dialog-input {
+  margin-top: 14px;
+}
+
+.dialog .bubble-actions {
+  margin-top: 20px;
+}

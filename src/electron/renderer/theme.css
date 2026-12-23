@@ -19,6 +19,7 @@
   --hover: rgba(60, 64, 67, 0.08);
   --pressed: rgba(60, 64, 67, 0.14);
   --accent: #1a73e8;
+  --on-accent: #ffffff;
   --accent-tonal: #d3e3fd;
   --accent-tonal-text: #041e49;
   --selected-row: #e8f0fe;
@@ -57,6 +58,7 @@
     --hover: rgba(232, 234, 237, 0.08);
     --pressed: rgba(232, 234, 237, 0.14);
     --accent: #8ab4f8;
+    --on-accent: #202124;
     --accent-tonal: #394457;
     --accent-tonal-text: #d3e3fd;
     --selected-row: #394457;

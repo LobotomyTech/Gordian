@@ -202,7 +202,10 @@ export class GordianBrowserEngine {
     }
     this.background.attachWindow(this.window);
     const window = this.window;
-    this.overlay = new ShellOverlay(window, this.options.rendererDir, this.options.preloadPath);
+    this.overlay = new ShellOverlay(window, this.options.rendererDir, this.options.preloadPath, () => {
+      const active = this.activeTabId ? this.tabs.get(this.activeTabId) : undefined;
+      active?.view.webContents.focus();
+    });
     const syncFrameColor = () => {
       if (!window.isDestroyed()) {
         window.setBackgroundColor(currentFrameColor());
