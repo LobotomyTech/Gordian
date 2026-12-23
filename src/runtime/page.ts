@@ -186,6 +186,9 @@ interface ElementCoordinates {
  * High-level EGO-parity Page controller built strictly on standard CDP over WebSocket.
  * Never calls `Runtime.enable` on the main world so anti-bot Runtime probes stay blind.
  */
+/** How long an in-flight command may still complete after a dialog opens before it is failed. */
+const DIALOG_INTERRUPT_GRACE_MS = 250;
+
 export class GordianPage {
   readonly cdp: WebSocketCdpClient;
   readonly targetId: string;
@@ -414,7 +417,13 @@ export class GordianPage {
       }
       this.pendingDialog = info;
       this.dialogSessionId = sid;
-      this.interruptAll(new DialogOpenError(info));
+      // The command that triggered the dialog may already have finished in the renderer, with its
+      // reply queued behind this event; only commands still blocked after a short grace are failed.
+      setTimeout(() => {
+        if (this.pendingDialog === info) {
+          this.interruptAll(new DialogOpenError(info));
+        }
+      }, DIALOG_INTERRUPT_GRACE_MS);
     });
     this.cdp.on("Page.javascriptDialogClosed", (_params, sid) => {
       if (this.isOwnSession(sid)) {

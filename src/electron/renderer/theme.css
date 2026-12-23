@@ -1,0 +1,124 @@
+/* Colour and type tokens for the browser frame and its popovers. Light is the reference; dark follows Chrome's dark frame. */
+:root {
+  color-scheme: light dark;
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+
+  --frame: #dee1e6;
+  --tab-active: #ffffff;
+  --tab-hover: #e9ebee;
+  --tab-separator: #9aa0a6;
+  --toolbar: #ffffff;
+  --toolbar-border: #dadce0;
+  --omnibox: #f1f3f4;
+  --omnibox-hover: #e8eaed;
+  --omnibox-focus: #ffffff;
+  --text: #202124;
+  --text-secondary: #5f6368;
+  --icon: #474747;
+  --icon-disabled: rgba(71, 71, 71, 0.38);
+  --hover: rgba(60, 64, 67, 0.08);
+  --pressed: rgba(60, 64, 67, 0.14);
+  --accent: #1a73e8;
+  --accent-tonal: #d3e3fd;
+  --accent-tonal-text: #041e49;
+  --selected-row: #e8f0fe;
+  --popup: #ffffff;
+  --popup-border: rgba(0, 0, 0, 0.08);
+  --popup-shadow: 0 1px 3px rgba(60, 64, 67, 0.3), 0 4px 8px 3px rgba(60, 64, 67, 0.15);
+  --divider: #e3e3e3;
+  --switch-track: #dadce0;
+
+  /* Chrome tab group colours (chip background, chip text). */
+  --group-0: #1a73e8; --group-0-text: #ffffff;
+  --group-1: #d93025; --group-1-text: #ffffff;
+  --group-2: #e37400; --group-2-text: #ffffff;
+  --group-3: #188038; --group-3-text: #ffffff;
+  --group-4: #d01884; --group-4-text: #ffffff;
+  --group-5: #a142f4; --group-5-text: #ffffff;
+  --group-6: #007b83; --group-6-text: #ffffff;
+  --group-7: #5f6368; --group-7-text: #ffffff;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --frame: #202124;
+    --tab-active: #35363a;
+    --tab-hover: #2b2c2f;
+    --tab-separator: #5f6368;
+    --toolbar: #35363a;
+    --toolbar-border: #202124;
+    --omnibox: #202124;
+    --omnibox-hover: #292a2d;
+    --omnibox-focus: #202124;
+    --text: #e8eaed;
+    --text-secondary: #9aa0a6;
+    --icon: #c4c7c5;
+    --icon-disabled: rgba(196, 199, 197, 0.38);
+    --hover: rgba(232, 234, 237, 0.08);
+    --pressed: rgba(232, 234, 237, 0.14);
+    --accent: #8ab4f8;
+    --accent-tonal: #394457;
+    --accent-tonal-text: #d3e3fd;
+    --selected-row: #394457;
+    --popup: #292a2d;
+    --popup-border: rgba(255, 255, 255, 0.08);
+    --popup-shadow: 0 1px 3px rgba(0, 0, 0, 0.5), 0 4px 8px 3px rgba(0, 0, 0, 0.3);
+    --divider: #3c4043;
+    --switch-track: #5f6368;
+
+    --group-0: #8ab4f8; --group-0-text: #202124;
+    --group-1: #f28b82; --group-1-text: #202124;
+    --group-2: #fdd663; --group-2-text: #202124;
+    --group-3: #81c995; --group-3-text: #202124;
+    --group-4: #ff8bcb; --group-4-text: #202124;
+    --group-5: #c58af9; --group-5-text: #202124;
+    --group-6: #78d9ec; --group-6-text: #202124;
+    --group-7: #bdc1c6; --group-7-text: #202124;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  font-family: var(--font);
+  font-size: 13px;
+  color: var(--text);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  border: 0;
+  background: none;
+  padding: 0;
+  margin: 0;
+  cursor: default;
+}
+
+svg.icon {
+  width: 20px;
+  height: 20px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  color: #ffffff;
+  font-weight: 600;
+  flex: none;
+}
