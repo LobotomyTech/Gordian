@@ -601,6 +601,14 @@ async function runCommand(inv: CliInvocation, timeoutMs: number | undefined): Pr
       return 0;
     }
 
+    if (cmd === "check" || cmd === "uncheck") {
+      if (isRefLike(sub!) && !page.getLastSnapshot()) await page.snapshot();
+      if (cmd === "check") await page.check(sub!);
+      else await page.uncheck(sub!);
+      console.log(`${cmd}ed ${sub}`);
+      return 0;
+    }
+
     if (cmd === "fill") {
       const value = rest[0];
       if (!sub || value === undefined) return usage("Usage: gordian fill <refOrSelector> <text>");

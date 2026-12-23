@@ -47,6 +47,11 @@ describe("gordian CLI end-to-end (headless app, separate processes per command)"
         res.write("<!doctype html><title>Stuck</title><p>loading");
         return;
       }
+      if (req.url === "/form") {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end('<!doctype html><title>Form</title><input id="agree" type="checkbox"><button id="btn">Go</button>');
+        return;
+      }
       const title = req.url === "/two" ? "Page Two" : "Round One";
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       res.end(`<!doctype html><html><head><title>${title}</title></head><body>${title}</body></html>`);
@@ -122,6 +127,31 @@ describe("gordian CLI end-to-end (headless app, separate processes per command)"
     const missing = await cli("run", "-e", `await useTaskSpace("never-created");`);
     assert.equal(missing.code, 1);
     assert.match(missing.stderr, /Task space not found: never-created/);
+  });
+
+  it("checks and unchecks a checkbox, and explains a wrong target", async () => {
+    const opened = await cli("open", `${baseUrl}/form`, "--task", "forms");
+    assert.equal(opened.code, 0, opened.stderr);
+    const ref = opened.stdout.match(/(@e\d+) \[checkbox/)?.[1];
+    assert.ok(ref, opened.stdout);
+    const isChecked = async (): Promise<string> =>
+      (await cli("eval", "document.getElementById('agree').checked", "--task", "forms")).stdout.trim();
+
+    const checked = await cli("check", ref, "--task", "forms");
+    assert.equal(checked.code, 0, checked.stderr);
+    assert.equal(checked.stdout.trim(), `checked ${ref}`);
+    assert.equal(await isChecked(), "true");
+    assert.equal((await cli("check", "#agree", "--task", "forms")).code, 0, "already checked is a no-op");
+
+    assert.equal((await cli("uncheck", "#agree", "--task", "forms")).code, 0);
+    assert.equal(await isChecked(), "false");
+
+    const wrong = await cli("check", "#btn", "--task", "forms");
+    assert.equal(wrong.code, 1);
+    assert.match(wrong.stderr, /<button id="btn"> is not a checkbox, radio button or switch; use click\(\)/);
+    const filled = await cli("fill", "#agree", "x", "--task", "forms");
+    assert.equal(filled.code, 1);
+    assert.match(filled.stderr, /is a checkbox; use check\(\) or uncheck\(\)/);
   });
 
   it("deletes profiles and refuses unknown or default ones", async () => {
