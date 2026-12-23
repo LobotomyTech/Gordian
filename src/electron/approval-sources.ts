@@ -5,6 +5,7 @@ import { ApprovalError, type ApprovalCenter, type ApprovalContext } from "./appr
 import { DISPLAY_CAPTURE_PERMISSION, DeviceApprovals, type DeviceRuntime } from "./approval-devices.js";
 import type { ApprovalDecision } from "./contracts.js";
 import { DownloadTracker, originOf, type ApprovalHost } from "./downloads.js";
+import { FrameHooks, dispatchFileChooserCancel } from "./approval-frames.js";
 
 /** Granted without asking: needed for copy/paste and video fullscreen to behave like Chrome. */
 const AUTO_ALLOWED_PERMISSIONS = new Set(["clipboard-read", "clipboard-sanitized-write", "fullscreen"]);
@@ -109,6 +110,7 @@ function hostOf(rawUrl: string): string {
 export class ApprovalBroker {
   readonly downloads: DownloadTracker;
   readonly devices: DeviceApprovals;
+  private readonly frames: FrameHooks;
   private readonly grants = new Map<string, boolean>();
   private readonly tabs = new Map<string, TrackedTab>();
   private interceptFingerprint = "";
@@ -121,6 +123,12 @@ export class ApprovalBroker {
   ) {
     this.downloads = new DownloadTracker(center, host, stateDir);
     this.devices = new DeviceApprovals(center, host, deviceRuntime);
+    this.frames = new FrameHooks({
+      center,
+      downloads: this.downloads,
+      context: (tabId) => this.context(tabId),
+      interceptsFileChooser: (tabId) => this.tabs.get(tabId)?.intercepting ?? true
+    });
     center.onChange(() => {
       const policy = center.getPolicy();
       const fingerprint = `${policy.agent["file-chooser"]}|${policy.human["file-chooser"]}`;
@@ -272,9 +280,10 @@ export class ApprovalBroker {
       console.warn(`[approvals] Cannot attach to tab ${tabId}; file choosers will not be intercepted:`, err);
       return;
     }
-    dbg.on("message", (_event, method, params) => {
+    dbg.on("message", (_event, method, params, sessionId) => {
       if (method === "Page.fileChooserOpened") {
-        this.onFileChooser(tabId, wc, params as { mode?: string; backendNodeId?: number });
+        // Choosers in cross-origin iframes arrive on the frame's session and must be answered there.
+        this.onFileChooser(tabId, wc, params as { mode?: string; backendNodeId?: number }, sessionId || undefined);
       } else if (method === "Page.javascriptDialogClosed") {
         const result = (params as { result?: boolean }).result === true;
         for (const approval of this.center.list({ tabId })) {
@@ -292,6 +301,7 @@ export class ApprovalBroker {
     // Page.enable only answers after the first navigation, so it must not be awaited here.
     dbg.sendCommand("Page.enable").catch((err: unknown) => this.logDebuggerFailure(tabId, wc, "Page.enable", err));
     this.syncInterception(tabId);
+    this.frames.install(tabId, wc);
   }
 
   private syncInterception(tabId: string): void {
@@ -304,14 +314,21 @@ export class ApprovalBroker {
       return;
     }
     tracked.intercepting = enabled;
-    tracked.webContents.debugger
-      .sendCommand("Page.setInterceptFileChooserDialog", { enabled })
-      .catch((err: unknown) =>
-        this.logDebuggerFailure(tabId, tracked.webContents, "Page.setInterceptFileChooserDialog", err)
-      );
+    for (const sessionId of [undefined, ...this.frames.sessionsOf(tabId)]) {
+      tracked.webContents.debugger
+        .sendCommand("Page.setInterceptFileChooserDialog", { enabled }, sessionId)
+        .catch((err: unknown) =>
+          this.logDebuggerFailure(tabId, tracked.webContents, "Page.setInterceptFileChooserDialog", err)
+        );
+    }
   }
 
-  private onFileChooser(tabId: string, wc: WebContents, params: { mode?: string; backendNodeId?: number }): void {
+  private onFileChooser(
+    tabId: string,
+    wc: WebContents,
+    params: { mode?: string; backendNodeId?: number },
+    sessionId: string | undefined
+  ): void {
     const mode = params.mode ?? "selectSingle";
     const multiple = mode === "selectMultiple";
     this.center.submit({
@@ -322,14 +339,21 @@ export class ApprovalBroker {
       detail: { mode },
       validate: (decision) => validateChosenFiles(decision, multiple),
       apply: (decision) => {
+        const backendNodeId = wc.isDestroyed() ? undefined : params.backendNodeId;
         if (decision.decision === "deny" || !decision.files?.length) {
+          // Pages (and the picker hooks) learn about the refusal the way Chrome reports a dismissed panel.
+          if (backendNodeId !== undefined) {
+            dispatchFileChooserCancel(wc, backendNodeId, sessionId).catch((err: unknown) =>
+              this.logDebuggerFailure(tabId, wc, "file chooser cancel", err)
+            );
+          }
           return;
         }
-        if (wc.isDestroyed() || params.backendNodeId === undefined) {
+        if (backendNodeId === undefined) {
           throw new ApprovalError(410, "The page no longer has this file field");
         }
         wc.debugger
-          .sendCommand("DOM.setFileInputFiles", { backendNodeId: params.backendNodeId, files: decision.files })
+          .sendCommand("DOM.setFileInputFiles", { backendNodeId, files: decision.files }, sessionId)
           .catch((err: unknown) => this.logDebuggerFailure(tabId, wc, "DOM.setFileInputFiles", err));
       }
     });

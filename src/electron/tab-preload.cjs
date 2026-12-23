@@ -6,6 +6,9 @@ const { contextBridge, ipcRenderer } = require("electron");
 
 const INTERNAL_PROTOCOL = "gordian:";
 const CHANGED_CHANNEL = "gordian-settings:changed";
+// Must match PAGE_PRINT_CHANNEL in approval-frames.ts and PRINT_MESSAGE_KEY in approval-page-hooks.ts.
+const PRINT_CHANNEL = "gordian-page:print";
+const PRINT_MESSAGE_KEY = "__printRequest";
 
 if (window.location.protocol === INTERNAL_PROTOCOL) {
   const call = (name, ...args) => ipcRenderer.invoke(`gordian-settings:${name}`, ...args);
@@ -31,4 +34,24 @@ if (window.location.protocol === INTERNAL_PROTOCOL) {
       return () => ipcRenderer.removeListener(CHANGED_CHANNEL, handler);
     }
   });
+} else if (window.top === window) {
+  // print() in this page or any of its frames posts a request here (see approval-page-hooks.ts).
+  // This listener is registered before any page script, so stopping the event hides it from pages.
+  window.addEventListener(
+    "message",
+    (event) => {
+      const data = event.data;
+      const request = event.isTrusted && data && typeof data === "object" ? data[PRINT_MESSAGE_KEY] : undefined;
+      if (!request || typeof request !== "object") {
+        return;
+      }
+      event.stopImmediatePropagation();
+      ipcRenderer.send(PRINT_CHANNEL, {
+        title: typeof request.title === "string" ? request.title : "",
+        url: typeof request.url === "string" ? request.url : "",
+        origin: event.origin
+      });
+    },
+    true
+  );
 }

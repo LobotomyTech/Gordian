@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
-import { copyFile, mkdir, rename, unlink } from "node:fs/promises";
+import { copyFile, mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { DownloadItem, Session, WebContents } from "electron";
 import { ApprovalError, type ApprovalCenter, type ApprovalContext } from "./approvals.js";
@@ -88,6 +88,43 @@ export class DownloadTracker {
           (filter.tabId === undefined || info.tabId === filter.tabId)
       )
       .map((info) => ({ ...info }));
+  }
+
+  /**
+   * Stores a file the browser produced itself (a printed page) and lists it like a finished
+   * download, so agents find it through the same API.
+   */
+  async saveGenerated(
+    context: ApprovalContext,
+    source: { url: string; fileName: string },
+    content: Uint8Array,
+    requestedPath?: string
+  ): Promise<DownloadInfo> {
+    const dir = downloadDirFor(this.stateDir, context);
+    await mkdir(requestedPath ? path.dirname(requestedPath) : dir, { recursive: true });
+    const savePath = requestedPath ?? this.reservePath(dir, source.fileName);
+    try {
+      await writeFile(savePath, content);
+    } finally {
+      this.reservedPaths.delete(savePath);
+    }
+    const now = new Date().toISOString();
+    const info: DownloadInfo = {
+      id: `dl_${randomUUID().slice(0, 8)}`,
+      url: source.url,
+      fileName: path.basename(savePath),
+      savePath,
+      state: "completed",
+      receivedBytes: content.length,
+      totalBytes: content.length,
+      tabId: context.tabId,
+      spaceId: context.spaceId,
+      profileId: context.profileId,
+      startedAt: now,
+      endedAt: now
+    };
+    this.remember(info);
+    return info;
   }
 
   private track(item: DownloadItem, context: ApprovalContext, webContents: WebContents | null): void {
