@@ -73,6 +73,11 @@ export interface BrowserEngineOptions {
   headless?: boolean;
   /** Launched by the CLI/daemon/MCP: show the window without activating the app. */
   launchInactive?: boolean;
+  /**
+   * Started by the CLI, daemon or MCP server. Tabs outside a TaskSpace then follow the agent
+   * approval policy too, because nobody is watching the window to answer a native picker.
+   */
+  agentDriven?: boolean;
   rendererDir: string;
   preloadPath: string;
 }
@@ -126,6 +131,8 @@ export class GordianBrowserEngine {
     );
     this.approvals.onChange(() => this.broadcastState());
     this.background = new BackgroundController(options.stateDir);
+    // Background mode changes who answers prompts on plain tabs, so the file picker hook must follow.
+    this.background.onChange(() => this.approvalBroker.refreshInterception());
     this.importer = new ChromeImportService({
       stateDir: options.stateDir,
       profiles: this.profiles,
@@ -752,8 +759,12 @@ export class GordianBrowserEngine {
       tabId: tab?.tabId ?? null,
       spaceId: space?.spaceId ?? null,
       profileId,
-      agent: space?.ownership === "agent"
+      agent: space ? space.ownership === "agent" : this.isUnattended()
     };
+  }
+
+  private isUnattended(): boolean {
+    return this.options.agentDriven === true || this.options.headless === true || this.background.get().runInBackground;
   }
 
   private configureSession(partition: string): Session {

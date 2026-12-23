@@ -14,7 +14,10 @@ const POLICY_LABELS = [
   ["basic-auth", "Sign-in prompts"],
   ["certificate", "Certificate warnings"],
   ["beforeunload", "Leave-page warnings"],
-  ["external-protocol", "Open external apps"]
+  ["external-protocol", "Open external apps"],
+  ["print", "Printing"],
+  ["device", "Connect to devices"],
+  ["client-certificate", "Security certificates"]
 ];
 const POLICY_ACTIONS = [["ask", "Ask"], ["allow", "Allow"], ["deny", "Block"]];
 const RESOLVED_BY = { human: "by you", agent: "by an agent", policy: "by your settings", timeout: "after no response" };

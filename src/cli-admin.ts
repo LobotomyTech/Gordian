@@ -25,7 +25,10 @@ const APPROVAL_KINDS: readonly ApprovalKind[] = [
   "basic-auth",
   "certificate",
   "beforeunload",
-  "external-protocol"
+  "external-protocol",
+  "print",
+  "device",
+  "client-certificate"
 ];
 const POLICY_ACTIONS: readonly ApprovalPolicyAction[] = ["ask", "allow", "deny"];
 const IMPORT_ITEMS: readonly ImportItem[] = ["cookies", "extensions", "passwords", "bookmarks"];

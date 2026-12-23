@@ -12,7 +12,10 @@ const APPROVAL_KINDS = [
   "basic-auth",
   "certificate",
   "beforeunload",
-  "external-protocol"
+  "external-protocol",
+  "print",
+  "device",
+  "client-certificate"
 ] as const;
 
 const taskProp: PropertySchema = {

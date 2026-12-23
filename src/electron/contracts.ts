@@ -15,7 +15,10 @@ export type ApprovalKind =
   | "basic-auth"
   | "certificate"
   | "beforeunload"
-  | "external-protocol";
+  | "external-protocol"
+  | "print"
+  | "device"
+  | "client-certificate";
 
 /** What happens to a new request of a given kind before anyone looks at it. */
 export type ApprovalPolicyAction = "ask" | "allow" | "deny";
@@ -55,6 +58,10 @@ export interface ApprovalDecision {
   /** basic-auth: credentials are passed through to Chromium and never logged or stored. */
   username?: string;
   password?: string;
+  /** device: id from `detail.devices` of the chooser (Bluetooth, HID, serial, USB). */
+  deviceId?: string;
+  /** client-certificate: fingerprint from `detail.certificates`. */
+  certificateFingerprint?: string;
 }
 
 export interface ResolvedApproval extends PendingApproval {
