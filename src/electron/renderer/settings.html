@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Settings</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%235f6368' stroke-width='2'%3E%3Ccircle cx='12' cy='12' r='3'/%3E%3Cpath d='M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="/settings.css" />
+  </head>
+  <body>
+    <aside class="sidebar">
+      <h1>Settings</h1>
+      <nav aria-label="Settings sections">
+        <a class="nav-item" href="/profiles" data-route="profiles">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" /><circle cx="12" cy="10" r="3" /><path d="M6.2 18.4a7 7 0 0 1 11.6 0" /></svg>
+          Profiles
+        </a>
+        <a class="nav-item" href="/import" data-route="import">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4M7.5 8.5 12 4l4.5 4.5M4 14v4.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V14" /></svg>
+          Import from Chrome
+        </a>
+        <a class="nav-item" href="/automation" data-route="automation">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3" /><path d="M12 3v2.5M12 18.5V21M5.6 5.6l1.8 1.8M16.6 16.6l1.8 1.8M3 12h2.5M18.5 12H21M5.6 18.4l1.8-1.8M16.6 7.4l1.8-1.8" /></svg>
+          Background &amp; Automation
+        </a>
+        <a class="nav-item" href="/approvals" data-route="approvals">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 5 6v5.5c0 4.3 3 8 7 9.5 4-1.5 7-5.2 7-9.5V6z" /><path d="m9 12 2 2 4-4" /></svg>
+          Pending Approvals
+          <span class="nav-count" id="nav-count" hidden></span>
+        </a>
+      </nav>
+    </aside>
+
+    <main class="content">
+      <section class="card" data-section="profiles" hidden>
+        <h2>Profiles</h2>
+        <p class="secondary">Each profile keeps its own sign-ins, cookies and site data.</p>
+        <ul class="list" id="profile-list"></ul>
+        <form class="row add-profile" id="add-profile-form">
+          <input id="new-profile-name" type="text" placeholder="Profile name" maxlength="40" aria-label="Profile name" />
+          <button class="btn primary" type="submit">Add profile</button>
+        </form>
+        <p class="message" id="profile-message" role="status"></p>
+      </section>
+
+      <section class="card" data-section="import" hidden>
+        <h2>Import from Chrome</h2>
+        <div class="row">
+          <label for="source-profile">Source profile</label>
+          <select id="source-profile"></select>
+        </div>
+        <div class="row">
+          <label for="target-profile">Target profile</label>
+          <select id="target-profile"></select>
+        </div>
+        <div class="row" id="new-target-row">
+          <label for="new-target-name">Profile name</label>
+          <input id="new-target-name" type="text" maxlength="40" />
+        </div>
+        <fieldset class="row stacked">
+          <legend>Data to import</legend>
+          <label class="check"><input type="checkbox" name="item" value="cookies" checked />Cookies &amp; Login Sessions</label>
+          <label class="check"><input type="checkbox" name="item" value="extensions" checked />Extensions</label>
+          <label class="check"><input type="checkbox" name="item" value="passwords" checked />Saved Passwords</label>
+          <label class="check"><input type="checkbox" name="item" value="bookmarks" checked />Bookmarks &amp; Settings</label>
+        </fieldset>
+        <div class="row actions">
+          <p class="secondary">macOS may ask you to allow access to Chrome's saved data.</p>
+          <button class="btn primary" id="import-button" type="button">Import Data</button>
+        </div>
+        <div class="result" id="import-result" role="status" hidden></div>
+        <div class="subsection" id="import-pending" hidden>
+          <h3>Pending Actions</h3>
+          <ul class="list" data-pending-list></ul>
+        </div>
+      </section>
+
+      <section class="card" data-section="automation" hidden>
+        <h2>Background &amp; Automation</h2>
+        <div class="row">
+          <div>
+            <div>Run in background</div>
+            <p class="secondary">Keep Gordian running after you close the window so agents can finish their work.</p>
+          </div>
+          <button class="switch" id="background-switch" type="button" role="switch" aria-checked="false" aria-label="Run in background"></button>
+        </div>
+        <div class="subsection">
+          <h3>When a page asks for something</h3>
+          <table class="policy">
+            <thead>
+              <tr><th scope="col"></th><th scope="col">Agent tasks</th><th scope="col">Your browsing</th></tr>
+            </thead>
+            <tbody id="policy-rows"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="card" data-section="approvals" hidden>
+        <h2>Pending Approvals</h2>
+        <ul class="list" data-pending-list></ul>
+        <div class="subsection">
+          <h3>Recent</h3>
+          <ul class="list" id="history-list"></ul>
+        </div>
+        <div class="subsection">
+          <h3>Downloads</h3>
+          <ul class="list" id="download-list"></ul>
+        </div>
+      </section>
+    </main>
+    <script src="/settings.js"></script>
+  </body>
+</html>

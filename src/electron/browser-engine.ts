@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import {
   BrowserWindow,
   WebContentsView,
@@ -19,6 +19,8 @@ import {
   getProfilePartition
 } from "./profile-manager.js";
 import { ChromeImportService } from "./import-service.js";
+import { guardInternalNavigation, installInternalPages } from "./internal-pages.js";
+import { NEWTAB_URL, blocksInternalNavigation, toDisplayUrl } from "./internal-url.js";
 import type {
   BrowserStateSnapshot,
   CreateTabParams,
@@ -31,7 +33,8 @@ import type {
 
 const TOP_CHROME_HEIGHT = 86;
 const SIDEBAR_WIDTH = 236;
-const NEWTAB_SCHEME_URL = "gordian://newtab";
+const NEWTAB_SCHEME_URL = NEWTAB_URL;
+const TAB_PRELOAD_FILE = "tab-preload.cjs";
 
 interface InternalTab {
   tabId: string;
@@ -79,7 +82,7 @@ export function normalizeNavigationUrl(rawInput: string): string {
   if (!trimmed || trimmed === NEWTAB_SCHEME_URL) {
     return NEWTAB_SCHEME_URL;
   }
-  if (/^(https?|file|data|about|chrome|devtools):/i.test(trimmed)) {
+  if (/^(https?|file|data|about|chrome|devtools|gordian):/i.test(trimmed)) {
     return trimmed;
   }
   if (/^localhost(:\d+)?(\/|$)/i.test(trimmed) || /^\d{1,3}(\.\d{1,3}){3}(:\d+)?(\/|$)/.test(trimmed)) {
@@ -109,7 +112,7 @@ export class GordianBrowserEngine {
   private spaceSeq = 0;
   private humanTabSeq = 0;
   private controlUrl: string;
-  private newtabFileUrl: string;
+  private readonly tabPreloadPath: string;
 
   constructor(options: BrowserEngineOptions) {
     this.options = options;
@@ -123,7 +126,6 @@ export class GordianBrowserEngine {
     );
     this.approvals.onChange(() => this.broadcastState());
     this.background = new BackgroundController(options.stateDir);
-    this.newtabFileUrl = pathToFileURL(path.join(options.rendererDir, "newtab.html")).href;
     this.importer = new ChromeImportService({
       stateDir: options.stateDir,
       profiles: this.profiles,
@@ -135,6 +137,7 @@ export class GordianBrowserEngine {
       },
       onProfilesChanged: () => this.broadcastState()
     });
+    this.tabPreloadPath = path.join(path.dirname(options.preloadPath), TAB_PRELOAD_FILE);
   }
 
   setControlUrl(url: string): void {
@@ -506,6 +509,7 @@ export class GordianBrowserEngine {
     const view = new WebContentsView({
       webPreferences: {
         partition,
+        preload: this.tabPreloadPath,
         contextIsolation: true,
         sandbox: true,
         nodeIntegration: false,
@@ -761,6 +765,7 @@ export class GordianBrowserEngine {
 
     ses.setUserAgent(buildCleanChromeUserAgent(ses.getUserAgent()));
     this.approvalBroker.attachSession(partition, ses);
+    installInternalPages(ses, this.options.rendererDir);
 
     // Re-apply imported extensions and settings: Electron does not remember them across restarts.
     this.importer.attachSession(partition, ses);
@@ -768,20 +773,6 @@ export class GordianBrowserEngine {
   }
 
   private async loadTabUrl(tab: InternalTab, normalizedUrl: string): Promise<void> {
-    if (normalizedUrl === NEWTAB_SCHEME_URL) {
-      const profile = this.profiles.get(tab.profileId);
-      const query = new URLSearchParams({
-        profile: profile?.name ?? tab.profileId,
-        profileId: tab.profileId,
-        cdpPort: String(this.options.cdpPort),
-        controlUrl: this.controlUrl
-      });
-      tab.url = NEWTAB_SCHEME_URL;
-      tab.title = "New Tab";
-      await tab.view.webContents.loadURL(`${this.newtabFileUrl}?${query.toString()}`);
-      return;
-    }
-
     tab.url = normalizedUrl;
     try {
       await tab.view.webContents.loadURL(normalizedUrl);
@@ -796,15 +787,15 @@ export class GordianBrowserEngine {
 
   private wireWebContentsEvents(tab: InternalTab): void {
     const wc = tab.view.webContents;
+    guardInternalNavigation(wc);
 
     const syncNavigation = () => {
       if (wc.isDestroyed()) {
         return;
       }
       const rawUrl = wc.getURL();
-      const isNewTab = rawUrl.startsWith(this.newtabFileUrl);
-      tab.url = isNewTab ? NEWTAB_SCHEME_URL : rawUrl || tab.url;
-      tab.title = isNewTab ? "New Tab" : wc.getTitle() || tab.url;
+      tab.url = rawUrl ? toDisplayUrl(rawUrl) : tab.url;
+      tab.title = wc.getTitle() || tab.url;
       tab.canGoBack = wc.navigationHistory.canGoBack();
       tab.canGoForward = wc.navigationHistory.canGoForward();
       this.broadcastState();
@@ -837,6 +828,9 @@ export class GordianBrowserEngine {
 
     // Open target="_blank" links as new tabs inside the same Profile/TaskSpace instead of popup OS windows.
     wc.setWindowOpenHandler(({ url }) => {
+      if (blocksInternalNavigation(wc.getURL(), url)) {
+        return { action: "deny" };
+      }
       void this.createTab({
         url,
         profileId: tab.profileId,

@@ -1,0 +1,147 @@
+:root {
+  color-scheme: light dark;
+  --page: #ffffff;
+  --text: #1f1f1f;
+  --secondary: #5f6368;
+  --field: #f1f3f4;
+  --field-hover: #e8eaed;
+  --tile: #f1f3f4;
+  --hover: rgba(31, 31, 31, 0.06);
+  --focus: #1a73e8;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #202124;
+    --text: #e8eaed;
+    --secondary: #9aa0a6;
+    --field: #303134;
+    --field-hover: #3c4043;
+    --tile: #3c4043;
+    --hover: rgba(255, 255, 255, 0.08);
+    --focus: #8ab4f8;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: var(--page);
+  color: var(--text);
+  font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+main {
+  width: min(584px, calc(100% - 48px));
+  margin: 0 auto;
+  padding-top: 22vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.wordmark {
+  margin: 0 0 28px;
+  font-size: 44px;
+  font-weight: 400;
+  letter-spacing: -0.5px;
+  color: var(--text);
+}
+
+.search {
+  width: 100%;
+  height: 48px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 20px;
+  border-radius: 24px;
+  background: var(--field);
+}
+
+.search:hover {
+  background: var(--field-hover);
+}
+
+.search:focus-within {
+  background: var(--page);
+  box-shadow: 0 1px 6px rgba(32, 33, 36, 0.28);
+}
+
+.search svg {
+  width: 20px;
+  height: 20px;
+  flex: none;
+  fill: none;
+  stroke: var(--secondary);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+.search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 16px;
+}
+
+.search input::placeholder {
+  color: var(--secondary);
+}
+
+.shortcuts {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px;
+  margin-top: 32px;
+}
+
+.shortcut {
+  width: 112px;
+  padding: 16px 8px 12px;
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  color: var(--text);
+  text-decoration: none;
+}
+
+.shortcut:hover {
+  background: var(--hover);
+}
+
+.shortcut:focus-visible {
+  outline: 2px solid var(--focus);
+}
+
+.tile {
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: var(--tile);
+  color: var(--secondary);
+  font-size: 18px;
+  font-weight: 500;
+}
+
+.label {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+}
