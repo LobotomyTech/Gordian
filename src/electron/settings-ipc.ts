@@ -13,9 +13,12 @@ import type {
   ImportReport,
   ImportRequest
 } from "./contracts.js";
+import { ImportServiceError } from "./import-service.js";
 import { isInternalUrl, isTrustedInternalSender, type InternalHost } from "./internal-url.js";
 import { DEFAULT_PROFILE_ID } from "./profile-manager.js";
 import type { BrowserStateSnapshot, ProfileInfo } from "./types.js";
+
+const HTTP_FORBIDDEN = 403;
 
 const CHANNEL_PREFIX = "gordian-settings:";
 const CHANGED_CHANNEL = `${CHANNEL_PREFIX}changed`;
@@ -222,14 +225,23 @@ export function registerSettingsIpc(host: SettingsHost): void {
   handle("navigate", ALL_INTERNAL, (event, input) => navigateSender(event, input));
   registerProfileHandlers(host);
   registerAutomationHandlers(host);
-  handle("import-sources", SETTINGS_ONLY, async () =>
-    (await host.importer.listSourceProfiles()).map((s) => ({
-      dir: s.dir,
-      directoryName: s.directoryName,
-      displayName: s.displayName,
-      browser: s.browser
-    }))
-  );
+  handle("import-sources", SETTINGS_ONLY, async () => {
+    try {
+      const sources = (await host.importer.listSourceProfiles()).map((s) => ({
+        dir: s.dir,
+        directoryName: s.directoryName,
+        displayName: s.displayName,
+        browser: s.browser
+      }));
+      return { sources, accessDenied: false };
+    } catch (err) {
+      // macOS privacy protection, not a missing Chrome: the page explains how to allow access.
+      if (err instanceof ImportServiceError && err.status === HTTP_FORBIDDEN) {
+        return { sources: [], accessDenied: true };
+      }
+      throw err;
+    }
+  });
   handle("import-run", SETTINGS_ONLY, async (_e, raw): Promise<ImportReport> => {
     const report = await host.importer.importFromChrome(await validateImportRequest(host, raw));
     host.broadcastState();
