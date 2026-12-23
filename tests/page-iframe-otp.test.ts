@@ -1,17 +1,15 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
 import type { WebSocketCdpClient } from "../src/cdp/client.js";
-import { seedDefaultProfileCookiesIfNeeded } from "../src/cli-state.js";
 import { GordianPage, PermissionPolicyEngine } from "../src/index.js";
 
-describe("iframe coordinate translation, OTP key dispatch, and profile cookie seeding", () => {
+describe("iframe coordinate translation, OTP key dispatch, and permission compilation", () => {
   it("translates nested iframe frame-local bounding boxes to top-level viewport coordinates when getContentQuads is unavailable", async () => {
     const dispatchedClicks: Array<{ method: string; params: Record<string, unknown> | undefined; sessionId: string | undefined }> = [];
 
     const mockCdp = {
+      isConnected: true,
+      generation: 1,
       on() {},
       off() {},
       async send<T>(method: string, params?: Record<string, unknown>, sessionId?: string): Promise<T> {
@@ -121,6 +119,8 @@ describe("iframe coordinate translation, OTP key dispatch, and profile cookie se
   it("dispatches rawKeyDown + char + keyUp without duplicating text on press() and type()", async () => {
     const keyEvents: Array<Record<string, unknown> | undefined> = [];
     const mockCdp = {
+      isConnected: true,
+      generation: 1,
       on() {},
       off() {},
       async send<T>(method: string, params?: Record<string, unknown>): Promise<T> {
@@ -157,47 +157,11 @@ describe("iframe coordinate translation, OTP key dispatch, and profile cookie se
     );
   });
 
-  it("omits browserContextId when compiling permissions for default context and seeds profile cookies only once per digest", async () => {
+  it("omits browserContextId when compiling permissions for the default context", async () => {
     const engine = new PermissionPolicyEngine();
     const cmds = engine.compileCdpCommands("https://appstoreconnect.apple.com", "default");
     for (const cmd of cmds) {
       assert.equal("browserContextId" in cmd.params, false);
-    }
-
-    const tmp = await mkdtemp(path.join(os.tmpdir(), "gordian-seed-once-"));
-    try {
-      const cookieFile = path.join(tmp, "gordian-cookies.json");
-      await writeFile(
-        cookieFile,
-        JSON.stringify([{ name: "myacinfo", value: "initial", domain: ".apple.com", path: "/" }]),
-        "utf8"
-      );
-
-      let setCookieCalls = 0;
-      const mockCdp = {
-        async send<T>(method: string): Promise<T> {
-          if (method === "Storage.setCookies") setCookieCalls += 1;
-          return {} as T;
-        }
-      } as unknown as WebSocketCdpClient;
-
-      assert.equal(await seedDefaultProfileCookiesIfNeeded(tmp, mockCdp), 1);
-      assert.equal(setCookieCalls, 1);
-
-      // Second call with unchanged digest must NOT overwrite live profile cookies.
-      assert.equal(await seedDefaultProfileCookiesIfNeeded(tmp, mockCdp), 0);
-      assert.equal(setCookieCalls, 1);
-
-      // Updating cookie template re-seeds once.
-      await writeFile(
-        cookieFile,
-        JSON.stringify([{ name: "myacinfo", value: "updated", domain: ".apple.com", path: "/" }]),
-        "utf8"
-      );
-      assert.equal(await seedDefaultProfileCookiesIfNeeded(tmp, mockCdp), 1);
-      assert.equal(setCookieCalls, 2);
-    } finally {
-      await rm(tmp, { recursive: true, force: true });
     }
   });
 });

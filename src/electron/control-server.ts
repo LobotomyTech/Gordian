@@ -1,6 +1,7 @@
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { GordianBrowserEngine } from "./browser-engine.js";
+import { DEFAULT_PROFILE_ID } from "./profile-manager.js";
 import type { CreateTabParams, CreateTaskSpaceParams, TaskOwnership } from "./types.js";
 
 export interface ControlServerOptions {
@@ -144,6 +145,24 @@ export class GordianControlServer {
         return;
       }
 
+      /* ---- cli-runtime: profile deletion ---------------------------------- */
+      const profileMatch = pathname.match(/^\/v1\/profiles\/([^/]+)$/);
+      if (method === "DELETE" && profileMatch && profileMatch[1] !== "switch") {
+        const profileId = decodeURIComponent(profileMatch[1]!);
+        // Validate before the engine starts closing tabs, so a refused delete changes nothing.
+        if (!engine.profiles.get(profileId)) {
+          sendJson(res, 404, { error: `Profile not found: ${profileId}` });
+          return;
+        }
+        if (profileId === DEFAULT_PROFILE_ID || engine.profiles.list().length <= 1) {
+          sendJson(res, 409, { error: `Profile "${profileId}" cannot be deleted: it is the default or last remaining profile.` });
+          return;
+        }
+        sendJson(res, 200, await engine.deleteProfile(profileId));
+        return;
+      }
+      /* ---- end cli-runtime ------------------------------------------------ */
+
       if (method === "GET" && pathname === "/v1/taskspaces") {
         const state = engine.getStateSnapshot();
         sendJson(res, 200, {
@@ -179,6 +198,10 @@ export class GordianControlServer {
         }
 
         if (method === "DELETE" && !action) {
+          if (!engine.findTaskSpace(idOrName)) {
+            sendJson(res, 404, { error: `TaskSpace not found: ${idOrName}` });
+            return;
+          }
           await engine.closeTaskSpace(idOrName);
           sendJson(res, 200, { closed: idOrName });
           return;

@@ -4,6 +4,7 @@ import path from "node:path";
 import { app, ipcMain, nativeTheme } from "electron";
 import { GordianBrowserEngine, resolveElectronAssetPaths } from "./browser-engine.js";
 import { GordianControlServer } from "./control-server.js";
+import { applyLocalNetworkRuntimePolicy, applyLocalNetworkSwitches } from "./local-network.js";
 import { installAppMenu } from "./menu.js";
 import type { DesktopStateRecord, TaskOwnership } from "./types.js";
 
@@ -53,6 +54,7 @@ app.commandLine.appendSwitch("disable-blink-features", "AutomationControlled");
 app.commandLine.appendSwitch("disable-background-timer-throttling");
 app.commandLine.appendSwitch("disable-backgrounding-occluded-windows");
 app.commandLine.appendSwitch("disable-renderer-backgrounding");
+applyLocalNetworkSwitches();
 
 nativeTheme.themeSource = "dark";
 
@@ -252,6 +254,7 @@ function registerIpcHandlers(engine: GordianBrowserEngine): void {
 
 if (gotSingleInstanceLock) {
   app.whenReady().then(() => {
+    applyLocalNetworkRuntimePolicy();
     void bootstrap().catch((err) => {
       console.error("Failed to bootstrap Gordian Electron:", err);
       app.exit(1);

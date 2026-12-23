@@ -7,6 +7,13 @@ import path from "node:path";
 import { WebSocketCdpClient } from "../cdp/client.js";
 import type { DesktopStateRecord } from "../electron/types.js";
 import {
+  DEFAULT_CONTROL_TIMEOUT_MS,
+  DEFAULT_DAEMON_START_TIMEOUT_MS,
+  HEALTH_PROBE_TIMEOUT_MS,
+  resolveTimeoutMs,
+  warn
+} from "../runtime/timeouts.js";
+import {
   buildElectronLaunchArgs,
   resolveElectronLaunchPlan,
   type DaemonEndpoint,
@@ -44,6 +51,8 @@ export interface GordianDaemonOptions {
   extraArgs?: readonly string[];
   /** Startup timeout in ms (default: 20000). */
   startupTimeoutMs?: number;
+  /** Budget for each control API request and CDP command (default: GORDIAN_TIMEOUT_MS or 15000). */
+  requestTimeoutMs?: number;
   /** Detach Electron process so desktop app outlives short-lived CLI calls (default: false). */
   detached?: boolean;
 }
@@ -65,6 +74,55 @@ export function findInstalledElectronTarget(
     return candidate;
   }
   return undefined;
+}
+
+/** Grace period for the app to exit after a quit request, before SIGTERM. */
+const QUIT_GRACE_MS = 3_000;
+const TERM_GRACE_MS = 3_000;
+const EXIT_POLL_MS = 50;
+const READY_POLL_MS = 60;
+const LOG_TAIL_CHARS = 800;
+/** Slack added to the server-side wait of long-poll routes before the client gives up. */
+const LONG_POLL_SLACK_MS = 5_000;
+
+export class ControlApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly method: string,
+    readonly endpoint: string
+  ) {
+    super(message);
+    this.name = "ControlApiError";
+  }
+}
+
+export interface ControlRequestOptions {
+  /** Overrides the per-request budget, e.g. for long-poll routes. */
+  timeoutMs?: number;
+  /** Server-side wait the request asks for; the client budget is extended by it. */
+  longPollMs?: number;
+  /** Cancels the request early (e.g. a long-poll that lost a race). */
+  signal?: AbortSignal;
+}
+
+async function readLogTail(logPath: string): Promise<string> {
+  if (!existsSync(logPath)) {
+    return "(no log written)";
+  }
+  try {
+    return (await readFile(logPath, "utf8")).slice(-LOG_TAIL_CHARS);
+  } catch (err) {
+    return `(log unreadable: ${err instanceof Error ? err.message : String(err)})`;
+  }
+}
+
+async function removeStateFile(filePath: string): Promise<void> {
+  try {
+    await rm(filePath, { force: true });
+  } catch (err) {
+    warn(`Could not remove stale state file ${filePath}`, err);
+  }
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -137,32 +195,70 @@ export class GordianDaemon {
     return this.spawnElectronBrowser();
   }
 
+  get requestTimeoutMs(): number {
+    return resolveTimeoutMs(this.options.requestTimeoutMs, DEFAULT_CONTROL_TIMEOUT_MS);
+  }
+
   async getClient(): Promise<WebSocketCdpClient> {
     const state = await this.start();
     if (this.browserClient?.isConnected) {
       return this.browserClient;
     }
-    this.browserClient = new WebSocketCdpClient(state.webSocketDebuggerUrl);
+    this.browserClient = this.createCdpClient(state.webSocketDebuggerUrl);
     await this.browserClient.connect();
     return this.browserClient;
+  }
+
+  /** Closes this process's CDP connection without stopping the desktop app. */
+  async disconnect(): Promise<void> {
+    const client = this.browserClient;
+    this.browserClient = undefined;
+    await client?.close();
+  }
+
+  private createCdpClient(url: string): WebSocketCdpClient {
+    return new WebSocketCdpClient(url, { requestTimeoutMs: this.requestTimeoutMs });
   }
 
   async controlRequest<TResult = unknown>(
     method: "GET" | "POST" | "DELETE",
     endpoint: string,
-    body?: unknown
+    body?: unknown,
+    options: ControlRequestOptions = {}
   ): Promise<TResult> {
     const state = await this.start();
     const url = new URL(endpoint, state.controlUrl).href;
+    const timeoutMs =
+      (options.timeoutMs ?? this.requestTimeoutMs) +
+      (options.longPollMs !== undefined ? options.longPollMs + LONG_POLL_SLACK_MS : 0);
     const init: RequestInit = {
       method,
-      headers: { "content-type": "application/json" }
+      headers: { "content-type": "application/json" },
+      signal: options.signal
+        ? AbortSignal.any([AbortSignal.timeout(timeoutMs), options.signal])
+        : AbortSignal.timeout(timeoutMs)
     };
     if (body !== undefined) {
       init.body = JSON.stringify(body);
     }
-    const res = await fetch(url, init);
-    const text = await res.text();
+    let res: Response;
+    let text: string;
+    try {
+      res = await fetch(url, init);
+      text = await res.text();
+    } catch (err) {
+      if (options.signal?.aborted) {
+        throw err;
+      }
+      if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) {
+        throw new Error(`Gordian did not answer ${method} ${endpoint} within ${timeoutMs}ms.`);
+      }
+      throw new Error(
+        `Cannot reach Gordian at ${state.controlUrl} (${method} ${endpoint}): ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+    }
     let parsed: unknown = {};
     if (text.trim().length > 0) {
       try {
@@ -176,7 +272,7 @@ export class GordianDaemon {
         typeof (parsed as { error?: unknown })?.error === "string"
           ? (parsed as { error: string }).error
           : `Control API ${method} ${endpoint} failed with HTTP ${res.status}`;
-      throw new Error(msg);
+      throw new ControlApiError(msg, res.status, method, endpoint);
     }
     return parsed as TResult;
   }
@@ -199,18 +295,28 @@ export class GordianDaemon {
     const controlUrl = this.state?.controlUrl;
 
     if (this.browserClient) {
-      await this.browserClient.close().catch(() => undefined);
+      await this.browserClient.close();
       this.browserClient = undefined;
     }
 
+    let quitAccepted = false;
     if (controlUrl) {
-      await fetch(`${controlUrl}/v1/app/quit`, { method: "POST" }).catch(() => undefined);
+      try {
+        const res = await fetch(`${controlUrl}/v1/app/quit`, {
+          method: "POST",
+          signal: AbortSignal.timeout(HEALTH_PROBE_TIMEOUT_MS)
+        });
+        quitAccepted = res.ok;
+      } catch (err) {
+        // Not fatal: the process is terminated by signal below.
+        warn("Graceful quit request failed; terminating the app process", err);
+      }
     }
 
-    if (pid !== undefined && isProcessAlive(pid)) {
-      const graceDeadline = Date.now() + 3000;
+    if (quitAccepted && pid !== undefined && isProcessAlive(pid)) {
+      const graceDeadline = Date.now() + QUIT_GRACE_MS;
       while (Date.now() < graceDeadline && isProcessAlive(pid)) {
-        await new Promise((r) => setTimeout(r, 40));
+        await new Promise((r) => setTimeout(r, EXIT_POLL_MS));
       }
     }
 
@@ -220,9 +326,9 @@ export class GordianDaemon {
       } catch {
         // Already exited.
       }
-      const termDeadline = Date.now() + 3000;
+      const termDeadline = Date.now() + TERM_GRACE_MS;
       while (Date.now() < termDeadline && isProcessAlive(pid)) {
-        await new Promise((r) => setTimeout(r, 50));
+        await new Promise((r) => setTimeout(r, EXIT_POLL_MS));
       }
       if (isProcessAlive(pid)) {
         try {
@@ -235,66 +341,109 @@ export class GordianDaemon {
 
     this.childProcess = undefined;
     this.state = undefined;
-    await rm(this.desktopFilePath, { force: true }).catch(() => undefined);
-    await rm(this.stateFilePath, { force: true }).catch(() => undefined);
+    await removeStateFile(this.desktopFilePath);
+    await removeStateFile(this.stateFilePath);
   }
 
-  async tryAttachExisting(): Promise<DaemonStateRecord | undefined> {
+  /**
+   * Attaches to the app recorded in desktop.json/daemon.json. Dead PIDs, corrupt files and
+   * records whose port no longer answers as that PID are treated as stale and removed; a live
+   * but unresponsive app is reported instead of silently spawning a second instance that would
+   * lose the single-instance lock.
+   */
+  async tryAttachExisting(
+    options: { duringStartup?: boolean; allowUnresponsive?: boolean } = {}
+  ): Promise<DaemonStateRecord | undefined> {
     const candidatePath = existsSync(this.desktopFilePath)
       ? this.desktopFilePath
       : existsSync(this.stateFilePath)
         ? this.stateFilePath
         : undefined;
-
     if (!candidatePath) {
       return undefined;
     }
 
+    let parsed: Partial<DesktopStateRecord & DaemonStateRecord>;
     try {
-      const raw = await readFile(candidatePath, "utf8");
-      const parsed = JSON.parse(raw) as Partial<DesktopStateRecord & DaemonStateRecord>;
-      if (
-        !parsed.pid ||
-        !parsed.controlUrl ||
-        !parsed.webSocketDebuggerUrl ||
-        !isProcessAlive(parsed.pid)
-      ) {
-        await rm(candidatePath, { force: true }).catch(() => undefined);
-        return undefined;
+      parsed = JSON.parse(await readFile(candidatePath, "utf8")) as typeof parsed;
+    } catch (err) {
+      if (options.duringStartup) {
+        return undefined; // The app may still be writing the file.
       }
-
-      const healthRes = await fetch(`${parsed.controlUrl}/v1/health`, {
-        signal: AbortSignal.timeout(2500)
-      });
-      if (!healthRes.ok) {
-        return undefined;
-      }
-
-      const record: DaemonStateRecord = {
-        pid: parsed.pid,
-        webSocketDebuggerUrl: parsed.webSocketDebuggerUrl,
-        userDataDir: parsed.userDataDir ?? path.join(this.stateDir, "electron-data"),
-        executablePath: parsed.executablePath ?? "",
-        headless: Boolean(parsed.headless),
-        channel: "electron-builtin",
-        startedAt: parsed.startedAt ?? new Date().toISOString(),
-        controlUrl: parsed.controlUrl,
-        controlPort: parsed.controlPort ?? Number(new URL(parsed.controlUrl).port),
-        cdpPort: parsed.cdpPort ?? 0,
-        engine: "electron"
-      };
-
-      this.state = record;
-      return record;
-    } catch {
+      warn(`Discarding unreadable ${path.basename(candidatePath)}`, err);
+      await removeStateFile(candidatePath);
       return undefined;
     }
+
+    if (!parsed.pid || !parsed.controlUrl || !parsed.webSocketDebuggerUrl || !isProcessAlive(parsed.pid)) {
+      await this.removeStateFiles();
+      return undefined;
+    }
+
+    const health = await this.probeHealth(parsed.controlUrl, parsed.pid);
+    if (health === "stale") {
+      await this.removeStateFiles();
+      return undefined;
+    }
+    if (health === "unresponsive" && !options.allowUnresponsive) {
+      if (options.duringStartup) {
+        return undefined;
+      }
+      throw new Error(
+        `Gordian (pid ${parsed.pid}) is running for ${this.stateDir} but its control server at ` +
+          `${parsed.controlUrl} is not responding. Run \`gordian app stop\` or end pid ${parsed.pid}.`
+      );
+    }
+
+    const record: DaemonStateRecord = {
+      pid: parsed.pid,
+      webSocketDebuggerUrl: parsed.webSocketDebuggerUrl,
+      userDataDir: parsed.userDataDir ?? path.join(this.stateDir, "electron-data"),
+      executablePath: parsed.executablePath ?? "",
+      headless: Boolean(parsed.headless),
+      channel: "electron-builtin",
+      startedAt: parsed.startedAt ?? new Date().toISOString(),
+      controlUrl: parsed.controlUrl,
+      controlPort: parsed.controlPort ?? Number(new URL(parsed.controlUrl).port),
+      cdpPort: parsed.cdpPort ?? 0,
+      engine: "electron"
+    };
+
+    this.state = record;
+    return record;
+  }
+
+  private async probeHealth(
+    controlUrl: string,
+    pid: number
+  ): Promise<"ok" | "stale" | "unresponsive"> {
+    try {
+      const res = await fetch(`${controlUrl}/v1/health`, {
+        signal: AbortSignal.timeout(HEALTH_PROBE_TIMEOUT_MS)
+      });
+      if (!res.ok) {
+        return "stale";
+      }
+      const body = (await res.json()) as { pid?: unknown };
+      // Another process reusing the port (or a recycled PID) is not our app.
+      return body.pid === pid ? "ok" : "stale";
+    } catch (err) {
+      if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) {
+        return "unresponsive";
+      }
+      // Connection refused: nothing listens on the recorded port, so the record is stale.
+      return "stale";
+    }
+  }
+
+  private async removeStateFiles(): Promise<void> {
+    await removeStateFile(this.desktopFilePath);
+    await removeStateFile(this.stateFilePath);
   }
 
   private async spawnElectronBrowser(): Promise<DaemonStateRecord> {
     await mkdir(this.stateDir, { recursive: true });
-    await rm(this.desktopFilePath, { force: true }).catch(() => undefined);
-    await rm(this.stateFilePath, { force: true }).catch(() => undefined);
+    await this.removeStateFiles();
 
     const cdpPort =
       this.options.remoteDebuggingPort && this.options.remoteDebuggingPort > 0
@@ -356,11 +505,20 @@ export class GordianDaemon {
     }
     this.childProcess = child;
 
-    const timeoutMs = this.options.startupTimeoutMs ?? 20_000;
-    const record = await this.waitForDesktopReady(child, spawnStartedAtMs, timeoutMs, logPath);
+    const timeoutMs = this.options.startupTimeoutMs ?? DEFAULT_DAEMON_START_TIMEOUT_MS;
+    let record: DaemonStateRecord;
+    try {
+      record = await this.waitForDesktopReady(child, spawnStartedAtMs, timeoutMs, logPath);
+    } catch (err) {
+      // Never leave a half-started app behind; it would hold the profile lock.
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+      }
+      throw err;
+    }
     this.state = record;
 
-    this.browserClient = new WebSocketCdpClient(record.webSocketDebuggerUrl);
+    this.browserClient = this.createCdpClient(record.webSocketDebuggerUrl);
     await this.browserClient.connect();
     return record;
   }
@@ -386,35 +544,33 @@ export class GordianDaemon {
     try {
       while (Date.now() < deadline) {
         if (hasExited) {
-          const logTail = existsSync(logPath)
-            ? (await readFile(logPath, "utf8").catch(() => "")).slice(-500)
-            : "";
+          const logTail = await readLogTail(logPath);
           throw new Error(
             `Gordian Electron exited before ready (code=${exitedCode}, signal=${exitedSignal}): ${logTail}`
           );
         }
 
-        if (existsSync(this.desktopFilePath)) {
-          try {
-            const info = await stat(this.desktopFilePath);
-            if (info.mtimeMs + 100 >= spawnStartedAtMs) {
-              const attached = await this.tryAttachExisting();
-              if (attached) {
-                return attached;
-              }
-            }
-          } catch {
-            // Retry until write completes.
+        const info = existsSync(this.desktopFilePath)
+          ? await stat(this.desktopFilePath).catch((err: unknown) => {
+              // Raced with the app rewriting the file; the next poll sees it.
+              if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+              return undefined;
+            })
+          : undefined;
+        if (info && info.mtimeMs + 100 >= spawnStartedAtMs) {
+          const attached = await this.tryAttachExisting({ duringStartup: true });
+          if (attached) {
+            return attached;
           }
         }
 
-        await new Promise((r) => setTimeout(r, 60));
+        await new Promise((r) => setTimeout(r, READY_POLL_MS));
       }
 
-      const logTail = existsSync(logPath)
-        ? (await readFile(logPath, "utf8").catch(() => "")).slice(-500)
-        : "";
-      throw new Error(`Timed out (${timeoutMs}ms) waiting for Gordian Electron to start. Log: ${logTail}`);
+      const logTail = await readLogTail(logPath);
+      throw new Error(
+        `Timed out (${timeoutMs}ms) waiting for Gordian Electron to start. Log tail: ${logTail}`
+      );
     } finally {
       child.off("exit", onExit);
     }
