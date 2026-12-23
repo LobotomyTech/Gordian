@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { closeSync, existsSync, openSync } from "node:fs";
 import { mkdir, readFile, rm, stat } from "node:fs/promises";
 import net from "node:net";
@@ -81,6 +81,8 @@ const QUIT_GRACE_MS = 3_000;
 const TERM_GRACE_MS = 3_000;
 const EXIT_POLL_MS = 50;
 const READY_POLL_MS = 60;
+const OPEN_COMMAND = "/usr/bin/open";
+const PGREP_COMMAND = "/usr/bin/pgrep";
 const LOG_TAIL_CHARS = 800;
 /** Slack added to the server-side wait of long-poll routes before the client gives up. */
 const LONG_POLL_SLACK_MS = 5_000;
@@ -493,11 +495,15 @@ export class GordianDaemon {
     const logPath = path.join(this.stateDir, "electron.log");
     const logFd = openSync(logPath, "w");
 
-    const child = spawn(target.executablePath, args, {
-      stdio: ["ignore", logFd, logFd],
-      detached,
-      env: buildCleanElectronEnv()
-    });
+    const bundle = target.isPackagedApp ? extractMacOsAppBundle(target.executablePath) : undefined;
+    const viaLaunchServices = bundle !== undefined && process.platform === "darwin";
+    const child = viaLaunchServices
+      ? spawnThroughLaunchServices(bundle, args, logFd)
+      : spawn(target.executablePath, args, {
+          stdio: ["ignore", logFd, logFd],
+          detached,
+          env: buildCleanElectronEnv()
+        });
     closeSync(logFd);
 
     if (detached) {
@@ -508,10 +514,12 @@ export class GordianDaemon {
     const timeoutMs = this.options.startupTimeoutMs ?? DEFAULT_DAEMON_START_TIMEOUT_MS;
     let record: DaemonStateRecord;
     try {
-      record = await this.waitForDesktopReady(child, spawnStartedAtMs, timeoutMs, logPath);
+      record = await this.waitForDesktopReady(child, spawnStartedAtMs, timeoutMs, logPath, viaLaunchServices);
     } catch (err) {
       // Never leave a half-started app behind; it would hold the profile lock.
-      if (child.exitCode === null && child.signalCode === null) {
+      if (viaLaunchServices) {
+        killAppsUsingStateDir(this.stateDir);
+      } else if (child.exitCode === null && child.signalCode === null) {
         child.kill("SIGKILL");
       }
       throw err;
@@ -527,7 +535,8 @@ export class GordianDaemon {
     child: ChildProcess,
     spawnStartedAtMs: number,
     timeoutMs: number,
-    logPath: string
+    logPath: string,
+    launcherOnly = false
   ): Promise<DaemonStateRecord> {
     const deadline = Date.now() + timeoutMs;
     let exitedCode: number | null = null;
@@ -535,6 +544,10 @@ export class GordianDaemon {
     let hasExited = false;
 
     const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+      // `open` returns as soon as LaunchServices has started the app; only its failure matters.
+      if (launcherOnly && code === 0) {
+        return;
+      }
       hasExited = true;
       exitedCode = code;
       exitedSignal = signal;
@@ -573,6 +586,34 @@ export class GordianDaemon {
       );
     } finally {
       child.off("exit", onExit);
+    }
+  }
+}
+
+/**
+ * Starts Gordian.app through LaunchServices instead of as a child of the calling shell. macOS
+ * then treats Gordian as responsible for its own privacy permissions (reading Chrome's data needs
+ * Full Disk Access granted to Gordian, not to whatever terminal or agent ran the CLI). `-g` keeps
+ * it in the background, `-n` allows one instance per state directory.
+ */
+function spawnThroughLaunchServices(bundle: string, args: readonly string[], logFd: number): ChildProcess {
+  return spawn(OPEN_COMMAND, ["-n", "-g", "-a", bundle, "--args", ...args], {
+    stdio: ["ignore", logFd, logFd],
+    env: buildCleanElectronEnv()
+  });
+}
+
+/** The app was started by LaunchServices, so its pid is found by its unique state directory. */
+function killAppsUsingStateDir(stateDir: string): void {
+  const found = spawnSync(PGREP_COMMAND, ["-f", `--state-dir=${stateDir}`], { encoding: "utf8" });
+  for (const line of found.stdout.split("\n")) {
+    const pid = Number.parseInt(line, 10);
+    if (Number.isInteger(pid) && pid > 0) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch (err) {
+        warn(`Could not stop half-started Gordian (pid ${pid})`, err);
+      }
     }
   }
 }

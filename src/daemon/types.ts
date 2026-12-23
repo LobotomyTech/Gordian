@@ -144,9 +144,9 @@ export function resolveElectronLaunchPlan(
   options: ElectronLaunchOptions,
   platform: NodeJS.Platform = process.platform
 ): ElectronLaunchPlan {
-  const preferLocal =
-    process.env.GORDIAN_USE_LOCAL_ELECTRON === "1" ||
-    existsSync(resolveLocalElectronBinary());
+  // The installed, signed Gordian.app is the default: Keychain and privacy grants belong to it.
+  // Tests and development builds opt into the repo's Electron explicitly.
+  const preferLocal = process.env.GORDIAN_USE_LOCAL_ELECTRON === "1";
 
   const executableCandidates: ElectronLaunchTarget[] = options.executablePath
     ? [
