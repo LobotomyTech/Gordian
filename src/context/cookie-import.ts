@@ -17,6 +17,7 @@ const CHROMIUM_ITERATIONS = 1003;
 const CHROMIUM_KEY_LENGTH = 16;
 const CHROMIUM_IV = Buffer.alloc(16, 0x20);
 const WEBKIT_EPOCH_OFFSET_SECONDS = 11_644_473_600;
+const SQLITE_SIDE_FILE_SUFFIXES = ["-wal", "-shm", "-journal"] as const;
 
 export interface KeychainEntrySpec {
   service: string;
@@ -72,6 +73,52 @@ export function deriveMacOsChromiumKey(safeStorageSecret: string): Buffer {
 }
 
 /**
+ * Decrypt a Chromium "v10"/"v11" Safe Storage blob (cookies, saved passwords).
+ * Unprefixed blobs predate encryption and are returned unchanged.
+ */
+export function decryptChromiumPayload(raw: Buffer, key: Buffer): Buffer {
+  const prefix = raw.subarray(0, 3).toString("utf8");
+  if (prefix !== "v10" && prefix !== "v11") {
+    return raw;
+  }
+  const ciphertext = raw.subarray(3);
+  if (ciphertext.length === 0) {
+    return Buffer.alloc(0);
+  }
+  const decipher = crypto.createDecipheriv("aes-128-cbc", key, CHROMIUM_IV);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+}
+
+/**
+ * Open a temporary copy of a Chromium SQLite database (plus its WAL/journal side files) so a
+ * running browser's locks and in-flight writes never affect, or get affected by, the reader.
+ */
+export async function withSqliteSnapshot<T>(
+  dbPath: string,
+  read: (db: DatabaseSync) => T
+): Promise<T> {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "gordian-sqlite-"));
+  try {
+    const tmpDb = path.join(tmpDir, path.basename(dbPath));
+    await cp(dbPath, tmpDb, { force: true });
+    for (const suffix of SQLITE_SIDE_FILE_SUFFIXES) {
+      if (existsSync(`${dbPath}${suffix}`)) {
+        await cp(`${dbPath}${suffix}`, `${tmpDb}${suffix}`, { force: true });
+      }
+    }
+    // Read-write on the private copy: SQLite must be able to roll back a hot journal.
+    const db = new DatabaseSync(tmpDb);
+    try {
+      return read(db);
+    } finally {
+      db.close();
+    }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
+/**
  * Decrypt a single Chromium cookie row, supporting both legacy v10/v11 payloads
  * and Chrome >= 130 payloads prefixed with SHA-256(host_key).
  */
@@ -92,18 +139,7 @@ export function decryptChromiumCookieValue(params: {
     ? params.encryptedValue
     : Buffer.from(params.encryptedValue);
 
-  const prefix = raw.subarray(0, 3).toString("utf8");
-  if (prefix !== "v10" && prefix !== "v11") {
-    return raw.toString("utf8");
-  }
-
-  const ciphertext = raw.subarray(3);
-  if (ciphertext.length === 0) {
-    return "";
-  }
-
-  const decipher = crypto.createDecipheriv("aes-128-cbc", params.key, CHROMIUM_IV);
-  let decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  let decrypted = decryptChromiumPayload(raw, params.key);
 
   const domainHash = crypto.createHash("sha256").update(params.hostKey).digest();
   if (decrypted.length >= 32 && decrypted.subarray(0, 32).equals(domainHash)) {
@@ -183,72 +219,68 @@ export async function readDecryptedCookiesFromProfile(options: {
     secret = await readMacOsKeychainSecret(candidates, options.keychainTimeoutMs ?? 15_000);
   }
 
-  const derivedKey = deriveMacOsChromiumKey(secret);
-  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "gordian-cookies-"));
+  return readCookiesDatabase(cookiesPath, deriveMacOsChromiumKey(secret));
+}
 
-  try {
-    const tmpDb = path.join(tmpDir, "Cookies");
-    await cp(cookiesPath, tmpDb, { force: true });
-    await cp(`${cookiesPath}-wal`, `${tmpDb}-wal`, { force: true }).catch(() => undefined);
-    await cp(`${cookiesPath}-shm`, `${tmpDb}-shm`, { force: true }).catch(() => undefined);
-
-    const db = new DatabaseSync(tmpDb, { readOnly: true });
+/** Reads and decrypts a Chromium `Cookies` database with an already-derived Safe Storage key. */
+export async function readCookiesDatabase(
+  cookiesPath: string,
+  key: Buffer
+): Promise<DecryptedCookiesResult> {
+  const rows = await withSqliteSnapshot(cookiesPath, (db) => {
     const stmt = db.prepare(
       "SELECT host_key, name, value, path, expires_utc, is_secure, is_httponly, samesite, encrypted_value FROM cookies"
     );
     // WebKit timestamps (microseconds since 1601) exceed Number.MAX_SAFE_INTEGER.
     stmt.setReadBigInts(true);
-    const rows = stmt.all() as unknown as SqliteCookieRow[];
-    db.close();
+    return stmt.all() as unknown as SqliteCookieRow[];
+  });
 
-    const cookies: SeedCookie[] = [];
-    let skippedCount = 0;
+  const cookies: SeedCookie[] = [];
+  let skippedCount = 0;
 
-    for (const row of rows) {
-      try {
-        const value = decryptChromiumCookieValue({
-          encryptedValue: row.encrypted_value,
-          plainValue: row.value,
-          hostKey: row.host_key,
-          key: derivedKey
-        });
+  for (const row of rows) {
+    try {
+      const value = decryptChromiumCookieValue({
+        encryptedValue: row.encrypted_value,
+        plainValue: row.value,
+        hostKey: row.host_key,
+        key
+      });
 
-        const cookie: SeedCookie = {
-          name: row.name,
-          value,
-          domain: row.host_key,
-          path: row.path || "/",
-          secure: Boolean(row.is_secure),
-          httpOnly: Boolean(row.is_httponly)
-        };
+      const cookie: SeedCookie = {
+        name: row.name,
+        value,
+        domain: row.host_key,
+        path: row.path || "/",
+        secure: Boolean(row.is_secure),
+        httpOnly: Boolean(row.is_httponly)
+      };
 
-        const sameSite = mapChromiumSameSite(Number(row.samesite));
-        if (sameSite !== undefined) {
-          cookie.sameSite = sameSite;
-        }
-
-        const expires = webkitTimestampToUnixSeconds(row.expires_utc);
-        if (expires !== undefined) {
-          cookie.expires = expires;
-        }
-
-        cookies.push(cookie);
-      } catch {
-        skippedCount += 1;
+      const sameSite = mapChromiumSameSite(Number(row.samesite));
+      if (sameSite !== undefined) {
+        cookie.sameSite = sameSite;
       }
+
+      const expires = webkitTimestampToUnixSeconds(row.expires_utc);
+      if (expires !== undefined) {
+        cookie.expires = expires;
+      }
+
+      cookies.push(cookie);
+    } catch {
+      skippedCount += 1;
     }
-
-    return {
-      cookies,
-      stats: {
-        totalRows: rows.length,
-        decryptedCount: cookies.length,
-        skippedCount
-      }
-    };
-  } finally {
-    await rm(tmpDir, { recursive: true, force: true });
   }
+
+  return {
+    cookies,
+    stats: {
+      totalRows: rows.length,
+      decryptedCount: cookies.length,
+      skippedCount
+    }
+  };
 }
 
 /**

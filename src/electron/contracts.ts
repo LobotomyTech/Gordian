@@ -111,6 +111,8 @@ export interface ImportReport {
   bookmarks?: { imported: number };
   /** Storage (localStorage/IndexedDB) copied alongside cookies. */
   storage?: { copied: boolean; reason?: string };
+  /** Imported with "bookmarks": preferences that were applied vs. present but not applied. */
+  settings?: { imported: string[]; notImported: string[] };
   warnings: string[];
 }
 
