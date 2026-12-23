@@ -17,6 +17,8 @@
   const backdrop = document.getElementById("backdrop");
   let request = null;
   let showSeq = 0;
+  // Helpers below are function declarations, so they are already defined here.
+  const approvalViews = window.GordianApprovalViews.create({ api, el, icon, report });
 
   function report(action) {
     return (err) => console.error(`Gordian: ${action} failed:`, err);
@@ -173,39 +175,6 @@
     panel.querySelector(".row")?.focus();
   }
 
-  function renderApprovalBubble(approval) {
-    panel.className = "panel bubble";
-    panel.removeAttribute("style");
-    panel.setAttribute("role", "dialog");
-    let host = approval.origin;
-    try {
-      host = new URL(approval.origin).host || approval.origin;
-    } catch (err) {
-      console.warn("Gordian: approval origin is not a URL, showing it as-is", err);
-    }
-    const closeBtn = el("button", "bubble-close");
-    closeBtn.type = "button";
-    closeBtn.title = "Close";
-    closeBtn.setAttribute("aria-label", "Close");
-    closeBtn.appendChild(icon("#i-close"));
-    closeBtn.addEventListener("click", () => close());
-    const head = el("div", "bubble-head");
-    head.append(el("div", "bubble-origin", host), closeBtn);
-    const body = el("div", "bubble-body");
-    body.append(icon(approval.kind === "download" ? "#i-download" : "#i-shield"), el("span", "bubble-title", approval.title));
-    const actions = el("div", "bubble-actions");
-    for (const [label, decision, style] of [["Deny", "deny", "btn-outline"], ["Allow", "allow", "btn-tonal"]]) {
-      const button = el("button", `btn ${style}`, label);
-      button.type = "button";
-      button.dataset.decision = decision;
-      button.addEventListener("click", () => {
-        void api.resolveApproval(approval.id, decision).catch(report(`${decision} request`));
-      });
-      actions.appendChild(button);
-    }
-    panel.replaceChildren(head, body, actions);
-  }
-
   async function show(next) {
     const seq = ++showSeq;
     request = next;
@@ -215,7 +184,7 @@
     backdrop.hidden = next.kind === "approval";
     if (next.kind === "approval") {
       if (!data.approval) return close();
-      renderApprovalBubble(data.approval);
+      approvalViews.render(panel, data.approval, data, close);
     } else {
       placeMenu(next.anchor);
       panel.setAttribute("role", "menu");
@@ -235,9 +204,11 @@
     panel.hidden = true;
     backdrop.hidden = true;
     panel.replaceChildren();
+    approvalViews.reset();
   });
   backdrop.addEventListener("mousedown", () => close());
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && request) close();
+    if (!request || approvalViews.handleKey(event)) return;
+    if (event.key === "Escape") close();
   });
 })();

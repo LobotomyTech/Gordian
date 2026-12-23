@@ -14,11 +14,18 @@ export interface OverlayAnchor {
   height: number;
 }
 
+/**
+ * Where an approval popover sits: `anchor` hangs a bubble under a toolbar control; `page` centres a
+ * dialog (page message, sign-in) at the top of the page area, the anchor being the browser frame.
+ */
+export type OverlayPlacement = "anchor" | "page";
+
 export interface OverlayRequest {
   kind: OverlayKind;
   /** Bounding box of the toolbar control the popover hangs from, in window coordinates. */
   anchor: OverlayAnchor;
   approvalId?: string;
+  placement?: OverlayPlacement;
   /** Profile menu: start with the "New Isolated Profile" name field open. */
   focusNewProfile?: boolean;
 }
@@ -30,9 +37,11 @@ export const OVERLAY_CHANGED_CHANNEL = "gordian:overlay:changed";
 /** The approval bubble only covers its own box so the page stays usable; width includes the shadow gutter. */
 const BUBBLE_VIEW_WIDTH = 368;
 const BUBBLE_INITIAL_HEIGHT = 168;
-const BUBBLE_MAX_HEIGHT = 400;
+const BUBBLE_MAX_HEIGHT = 480;
 /** Space left of the anchor so the bubble's shadow is not clipped by the view edge. */
 const BUBBLE_GUTTER = 12;
+/** Page dialogs are 448px wide like Chrome's, plus the shadow gutter on both sides. */
+const DIALOG_VIEW_WIDTH = 448 + BUBBLE_GUTTER * 2;
 const TRANSPARENT = "#00000000";
 
 export class ShellOverlay {
@@ -41,9 +50,12 @@ export class ShellOverlay {
   private readonly view: WebContentsView;
   private current: OverlayRequest | null = null;
   private bubbleHeight = BUBBLE_INITIAL_HEIGHT;
+  private readonly focusPage: () => void;
 
-  constructor(window: BrowserWindow, rendererDir: string, preloadPath: string) {
+  /** `focusPage` hands keyboard focus back to the visible page once a page dialog is answered. */
+  constructor(window: BrowserWindow, rendererDir: string, preloadPath: string, focusPage: () => void) {
     this.window = window;
+    this.focusPage = focusPage;
     this.htmlPath = path.join(rendererDir, "overlay.html");
     this.view = new WebContentsView({
       webPreferences: {
@@ -59,6 +71,12 @@ export class ShellOverlay {
     window.on("blur", () => {
       if (this.current && this.current.kind !== "approval") {
         this.close();
+      }
+    });
+    // Focus is only taken while Gordian is the active app, so it is handed over when the person comes back.
+    window.on("focus", () => {
+      if (this.current && takesFocus(this.current)) {
+        this.view.webContents.focus();
       }
     });
     // A detached view is not torn down with the window, so release it explicitly.
@@ -92,8 +110,9 @@ export class ShellOverlay {
     this.window.contentView.addChildView(this.view);
     this.layout();
     this.view.webContents.send(OVERLAY_SHOW_CHANNEL, request);
-    // Menus take keyboard focus so Esc and arrow keys reach them; a bubble must not pull focus from typing.
-    if (request.kind !== "approval") {
+    // Menus and page dialogs take keyboard focus (Esc, Enter, arrows); a bubble must not pull focus from typing.
+    // Never while another app is in front: focusing a view must not bring Gordian forward.
+    if (takesFocus(request) && this.window.isFocused()) {
       this.view.webContents.focus();
     }
     this.notifyShell();
@@ -104,12 +123,14 @@ export class ShellOverlay {
     if (!this.current || (kind && this.current.kind !== kind)) {
       return;
     }
-    const wasMenu = this.current.kind !== "approval";
+    const closing = this.current;
     this.current = null;
     if (!this.window.isDestroyed()) {
       this.window.contentView.removeChildView(this.view);
-      if (wasMenu) {
+      if (closing.kind !== "approval") {
         this.window.webContents.focus();
+      } else if (closing.placement === "page" && this.window.isFocused()) {
+        this.focusPage();
       }
     }
     if (!this.view.webContents.isDestroyed()) {
@@ -143,6 +164,16 @@ export class ShellOverlay {
       return;
     }
     const { anchor } = this.current;
+    if (this.current.placement === "page") {
+      // Centred on the live window width, so resizing keeps the dialog in the middle.
+      this.view.setBounds({
+        x: Math.max(0, Math.round((width - DIALOG_VIEW_WIDTH) / 2)),
+        y: anchor.y + anchor.height,
+        width: Math.min(DIALOG_VIEW_WIDTH, width),
+        height: this.bubbleHeight
+      });
+      return;
+    }
     const x = Math.max(0, Math.min(anchor.x - BUBBLE_GUTTER, width - BUBBLE_VIEW_WIDTH));
     this.view.setBounds({
       x,
@@ -161,4 +192,8 @@ export class ShellOverlay {
       : null;
     this.window.webContents.send(OVERLAY_CHANGED_CHANNEL, current);
   }
+}
+
+function takesFocus(request: OverlayRequest): boolean {
+  return request.kind !== "approval" || request.placement === "page";
 }

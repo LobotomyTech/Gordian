@@ -1,15 +1,17 @@
 import path from "node:path";
-import { ipcMain, nativeImage, type Extension, type IpcMainInvokeEvent } from "electron";
+import { app, ipcMain, nativeImage, type Extension, type IpcMainInvokeEvent } from "electron";
 import type { GordianBrowserEngine } from "./browser-engine.js";
-import type { PendingApproval } from "./contracts.js";
+import type { ApprovalDecision, PendingApproval } from "./contracts.js";
 import { popupGroupMenu, popupToolbarMenu, type MenuPoint } from "./menu.js";
 import { openHumanTab, openSettingsPage } from "./shell-actions.js";
-import type { OverlayAnchor, OverlayKind, OverlayRequest } from "./shell-overlay.js";
+import type { OverlayAnchor, OverlayKind, OverlayPlacement, OverlayRequest } from "./shell-overlay.js";
 import type { ProfileInfo, TaskOwnership } from "./types.js";
 
 /** Square size the extensions menu draws icons at (2x for Retina). */
 const EXTENSION_ICON_SIZE = 32;
 const OVERLAY_KINDS: readonly OverlayKind[] = ["profile", "extensions", "approval"];
+const OVERLAY_PLACEMENTS: readonly OverlayPlacement[] = ["anchor", "page"];
+const APP_BUNDLE_SUFFIX = /\.app$/i;
 const SETTINGS_SECTIONS = new Set(["profiles", "import", "background", "approvals"]);
 
 interface ExtensionSummary {
@@ -25,6 +27,15 @@ export interface OverlayData {
   runInBackground: boolean;
   extensions: ExtensionSummary[];
   approval: PendingApproval | null;
+  /** Name of the app that opens an external link (e.g. "zoom.us"), empty when unknown. */
+  externalApp: string;
+}
+
+/** What the person typed into a page dialog or sign-in sheet; only strings are passed on. */
+interface ApprovalAnswer {
+  promptText?: unknown;
+  username?: unknown;
+  password?: unknown;
 }
 
 type ShellHandler = (event: IpcMainInvokeEvent, ...args: never[]) => unknown;
@@ -97,12 +108,15 @@ function registerTaskIpc(engine: GordianBrowserEngine, handle: Handle): void {
   handle("gordian:shell:group-menu", (_event, spaceId: string, point: MenuPoint) =>
     popupGroupMenu(engine, spaceId, toPoint(point))
   );
-  handle("gordian:approval:resolve", (_event, id: string, decision: "allow" | "deny") => {
+  handle("gordian:approval:resolve", (_event, id: string, decision: "allow" | "deny", answer?: ApprovalAnswer) => {
     if (decision !== "allow" && decision !== "deny") {
       throw new Error('decision must be "allow" or "deny"');
     }
+    // Sign-in credentials go straight to Chromium through the approval; they are never logged or returned.
+    // Resolve before closing: if the answer is rejected, the popover stays up so the person can retry.
+    const resolved = engine.approvals.resolve(id, toDecision(decision, answer), "human");
     engine.getOverlay()?.close("approval");
-    return engine.approvals.resolve(id, { decision }, "human");
+    return { id: resolved.id, decision: resolved.decision };
   });
 }
 
@@ -119,12 +133,14 @@ function registerOverlayIpc(engine: GordianBrowserEngine, handle: Handle): void 
   handle("gordian:overlay:data", (_event, request: OverlayRequest): OverlayData => {
     const state = engine.getStateSnapshot();
     const approvalId = request?.approvalId;
+    const approval = approvalId ? (engine.approvals.list().find((a) => a.id === approvalId) ?? null) : null;
     return {
       profiles: state.profiles,
       activeProfileId: state.activeProfileId,
       runInBackground: engine.background.get().runInBackground,
       extensions: request?.kind === "extensions" ? listActiveTabExtensions(engine) : [],
-      approval: approvalId ? (engine.approvals.list().find((a) => a.id === approvalId) ?? null) : null
+      approval,
+      externalApp: approval?.kind === "external-protocol" ? externalAppName(approval) : ""
     };
   });
 }
@@ -147,8 +163,33 @@ function toOverlayRequest(raw: OverlayRequest): OverlayRequest {
     kind: raw.kind,
     anchor,
     ...(typeof raw.approvalId === "string" ? { approvalId: raw.approvalId } : {}),
-    ...(raw.focusNewProfile === true ? { focusNewProfile: true } : {})
+    ...(raw.focusNewProfile === true ? { focusNewProfile: true } : {}),
+    ...(OVERLAY_PLACEMENTS.includes(raw.placement as OverlayPlacement) ? { placement: raw.placement } : {})
   };
+}
+
+function toDecision(decision: "allow" | "deny", answer: ApprovalAnswer | undefined): ApprovalDecision {
+  if (decision === "deny" || !answer) {
+    return { decision };
+  }
+  const text = (value: unknown) => (typeof value === "string" ? value : undefined);
+  const promptText = text(answer.promptText);
+  const username = text(answer.username);
+  const password = text(answer.password);
+  return {
+    decision,
+    ...(promptText !== undefined ? { promptText } : {}),
+    ...(username !== undefined ? { username } : {}),
+    ...(password !== undefined ? { password } : {})
+  };
+}
+
+function externalAppName(approval: PendingApproval): string {
+  const scheme = approval.detail.scheme;
+  if (typeof scheme !== "string" || !scheme) {
+    return "";
+  }
+  return app.getApplicationNameForProtocol(`${scheme}:`).replace(APP_BUNDLE_SUFFIX, "");
 }
 
 function listActiveTabExtensions(engine: GordianBrowserEngine): ExtensionSummary[] {
