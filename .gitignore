@@ -9,3 +9,4 @@ coverage/
 credentials.json
 *.tgz
 assets/Gordian.iconset/
+.worktrees/
