@@ -17,7 +17,7 @@
   },
   "scripts": {
     "clean": "rm -rf dist release",
-    "copy:assets": "mkdir -p dist/src/electron/renderer && cp src/electron/preload.cjs dist/src/electron/preload.cjs && cp -R src/electron/renderer/. dist/src/electron/renderer/",
+    "copy:assets": "mkdir -p dist/src/electron/renderer && cp src/electron/preload.cjs dist/src/electron/preload.cjs && cp src/electron/tab-preload.cjs dist/src/electron/tab-preload.cjs && cp -R src/electron/renderer/. dist/src/electron/renderer/",
     "build": "tsc -p tsconfig.json && npm run copy:assets && chmod +x dist/src/cli.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test dist/tests/*.test.js",

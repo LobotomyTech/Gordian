@@ -4,7 +4,11 @@ import path from "node:path";
 import { app, ipcMain, nativeTheme } from "electron";
 import { GordianBrowserEngine, resolveElectronAssetPaths } from "./browser-engine.js";
 import { GordianControlServer } from "./control-server.js";
+import { registerInternalScheme } from "./internal-pages.js";
+import { applyLocalNetworkRuntimePolicy, applyLocalNetworkSwitches } from "./local-network.js";
 import { installAppMenu } from "./menu.js";
+import { registerSettingsIpc } from "./settings-ipc.js";
+import { installUiPagesStubs } from "./stubs-ui-pages.js";
 import type { DesktopStateRecord, TaskOwnership } from "./types.js";
 
 function readArgValue(name: string): string | undefined {
@@ -53,6 +57,8 @@ app.commandLine.appendSwitch("disable-blink-features", "AutomationControlled");
 app.commandLine.appendSwitch("disable-background-timer-throttling");
 app.commandLine.appendSwitch("disable-backgrounding-occluded-windows");
 app.commandLine.appendSwitch("disable-renderer-backgrounding");
+applyLocalNetworkSwitches();
+registerInternalScheme();
 
 nativeTheme.themeSource = "dark";
 
@@ -139,6 +145,7 @@ async function bootstrap(): Promise<void> {
   registerIpcHandlers(engine);
   installAppMenu(engine);
   await engine.init();
+  registerSettingsIpc(installUiPagesStubs(engine));
 
   const controlServer = new GordianControlServer({
     engine,
@@ -252,6 +259,7 @@ function registerIpcHandlers(engine: GordianBrowserEngine): void {
 
 if (gotSingleInstanceLock) {
   app.whenReady().then(() => {
+    applyLocalNetworkRuntimePolicy();
     void bootstrap().catch((err) => {
       console.error("Failed to bootstrap Gordian Electron:", err);
       app.exit(1);

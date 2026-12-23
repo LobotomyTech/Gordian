@@ -3,207 +3,25 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>New Tab — Gordian</title>
-    <style>
-      :root {
-        --bg: #111214;
-        --surface: #17191e;
-        --border: rgba(255, 255, 255, 0.08);
-        --border-hover: rgba(255, 255, 255, 0.16);
-        --text: #eceef2;
-        --sub: #8b92a1;
-        --muted: #5a6170;
-        --accent: #5b8af5;
-      }
-      * {
-        box-sizing: border-box;
-        margin: 0;
-        padding: 0;
-      }
-      body {
-        min-height: 100vh;
-        background: var(--bg);
-        color: var(--text);
-        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        padding: 32px;
-        -webkit-font-smoothing: antialiased;
-      }
-      .shell {
-        width: 100%;
-        max-width: 540px;
-        display: flex;
-        flex-direction: column;
-        gap: 28px;
-      }
-      .brand {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-      }
-      .brand-left {
-        display: flex;
-        align-items: center;
-        gap: 12px;
-      }
-      .mark {
-        width: 32px;
-        height: 32px;
-        border-radius: 8px;
-        border: 1px solid var(--border);
-        background: var(--surface);
-        display: flex;
-        align-items: center;
-        justify-content: center;
-      }
-      .mark svg {
-        width: 18px;
-        height: 18px;
-      }
-      h1 {
-        font-size: 18px;
-        font-weight: 600;
-        letter-spacing: -0.02em;
-      }
-      .profile-tag {
-        font-family: "SF Mono", ui-monospace, Menlo, monospace;
-        font-size: 11px;
-        color: var(--sub);
-        padding: 4px 9px;
-        border-radius: 5px;
-        border: 1px solid var(--border);
-        background: var(--surface);
-      }
-      .search-box {
-        display: flex;
-        align-items: center;
-        height: 44px;
-        padding: 0 14px;
-        border-radius: 9px;
-        border: 1px solid var(--border);
-        background: var(--surface);
-        transition: border-color 120ms ease;
-      }
-      .search-box:focus-within {
-        border-color: var(--accent);
-      }
-      .search-box input {
-        width: 100%;
-        border: none;
-        outline: none;
-        background: transparent;
-        color: var(--text);
-        font-size: 14px;
-      }
-      .search-box input::placeholder {
-        color: var(--muted);
-      }
-      .links {
-        display: grid;
-        grid-template-columns: repeat(4, 1fr);
-        gap: 8px;
-      }
-      .link-card {
-        text-decoration: none;
-        color: var(--text);
-        padding: 12px 10px;
-        border-radius: 8px;
-        border: 1px solid var(--border);
-        background: var(--surface);
-        display: flex;
-        flex-direction: column;
-        gap: 4px;
-        transition: border-color 120ms ease, background 120ms ease;
-      }
-      .link-card:hover {
-        border-color: var(--border-hover);
-        background: #1d2027;
-      }
-      .link-name {
-        font-size: 12.5px;
-        font-weight: 500;
-      }
-      .link-host {
-        font-family: "SF Mono", ui-monospace, Menlo, monospace;
-        font-size: 10.5px;
-        color: var(--muted);
-      }
-      .meta {
-        font-family: "SF Mono", ui-monospace, Menlo, monospace;
-        font-size: 11px;
-        color: var(--muted);
-        display: flex;
-        justify-content: space-between;
-        border-top: 1px solid var(--border);
-        padding-top: 14px;
-      }
-    </style>
+    <meta name="color-scheme" content="light dark" />
+    <title>New Tab</title>
+    <link rel="stylesheet" href="/newtab.css" />
   </head>
   <body>
-    <main class="shell">
-      <div class="brand">
-        <div class="brand-left">
-          <div class="mark">
-            <svg viewBox="0 0 24 24" fill="none" stroke="#ECEEF2" stroke-width="1.75">
-              <circle cx="12" cy="12" r="7.5" />
-              <path d="M12 4.5c2.8 2.2 2.8 12.8 0 15M4.5 12h15" />
-            </svg>
-          </div>
-          <h1>Gordian</h1>
-        </div>
-        <div id="profile-tag" class="profile-tag">persist:default</div>
-      </div>
-
-      <form id="nav-form" class="search-box" autocomplete="off">
-        <input id="nav-input" type="text" placeholder="Enter URL or search..." autofocus />
+    <main>
+      <h1 class="wordmark">Gordian</h1>
+      <form id="search-form" class="search" role="search" autocomplete="off">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6" /><path d="m15 15 5 5" /></svg>
+        <input id="search-input" type="text" placeholder="Search or type a web address" aria-label="Search or type a web address" autofocus />
       </form>
-
-      <div class="links">
-        <a class="link-card" href="https://example.com">
-          <span class="link-name">Example</span>
-          <span class="link-host">example.com</span>
-        </a>
-        <a class="link-card" href="https://github.com">
-          <span class="link-name">GitHub</span>
-          <span class="link-host">github.com</span>
-        </a>
-        <a class="link-card" href="https://news.ycombinator.com">
-          <span class="link-name">Hacker News</span>
-          <span class="link-host">ycombinator</span>
-        </a>
-        <a class="link-card" href="https://www.reddit.com">
-          <span class="link-name">Reddit</span>
-          <span class="link-host">reddit.com</span>
-        </a>
-      </div>
-
-      <div class="meta">
-        <span>Built-in Chromium</span>
-        <span id="runtime-meta">CDP :9333</span>
-      </div>
+      <nav class="shortcuts" aria-label="Shortcuts">
+        <a class="shortcut" href="https://github.com"><span class="tile">G</span><span class="label">GitHub</span></a>
+        <a class="shortcut" href="https://www.wikipedia.org"><span class="tile">W</span><span class="label">Wikipedia</span></a>
+        <a class="shortcut" href="https://news.ycombinator.com"><span class="tile">H</span><span class="label">Hacker News</span></a>
+        <a class="shortcut" href="https://www.reddit.com"><span class="tile">R</span><span class="label">Reddit</span></a>
+        <a class="shortcut" href="https://www.youtube.com"><span class="tile">Y</span><span class="label">YouTube</span></a>
+      </nav>
     </main>
-
-    <script>
-      const params = new URLSearchParams(window.location.search);
-      const profileId = params.get("profileId") || "default";
-      const cdpPort = params.get("cdpPort") || "9333";
-      document.getElementById("profile-tag").textContent = "persist:" + profileId;
-      document.getElementById("runtime-meta").textContent = "CDP :" + cdpPort;
-
-      document.getElementById("nav-form").addEventListener("submit", (e) => {
-        e.preventDefault();
-        const raw = document.getElementById("nav-input").value.trim();
-        if (!raw) return;
-        if (/^https?:\/\//i.test(raw)) {
-          window.location.href = raw;
-        } else if (!/\s/.test(raw) && raw.includes(".")) {
-          window.location.href = "https://" + raw;
-        } else {
-          window.location.href = "https://www.google.com/search?q=" + encodeURIComponent(raw);
-        }
-      });
-    </script>
+    <script src="/newtab.js"></script>
   </body>
 </html>
