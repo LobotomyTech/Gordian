@@ -1,6 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { WebSocketCdpClient } from "../cdp/client.js";
 import { injectCookiesViaCdp } from "../context/cookie-import.js";
@@ -10,7 +8,7 @@ import {
   type SeedCookie,
   type TaskContextLease
 } from "../context/isolation.js";
-import { GordianDaemon, type GordianDaemonOptions } from "../daemon/daemon.js";
+import { ControlApiError, GordianDaemon, type GordianDaemonOptions } from "../daemon/daemon.js";
 import type { TabInfo, TaskSpaceInfo } from "../electron/types.js";
 import {
   ExtensionManager,
@@ -30,6 +28,20 @@ import {
 } from "../takeover/protocol.js";
 import { TakeoverServer } from "../takeover/server.js";
 import { GordianPage } from "./page.js";
+import { warn } from "./timeouts.js";
+
+const HTTP_NOT_FOUND = 404;
+const POPUP_TIMEOUT_MS = 15_000;
+const POPUP_POLL_MS = 100;
+
+function isNotFound(err: unknown): boolean {
+  return err instanceof ControlApiError && err.status === HTTP_NOT_FOUND;
+}
+
+export interface FinishTaskOptions {
+  /** `true` keeps the whole space open; a label list closes every other page but keeps the space. */
+  keep?: boolean | readonly string[];
+}
 
 export interface CreateTaskOptions {
   taskId?: string;
@@ -42,6 +54,8 @@ export interface CreateTaskOptions {
   proxyServer?: string;
   permissionMatrix?: PermissionMatrixConfig;
   stealth?: StealthProfile | false;
+  /** Attach to an existing space with the same name (and all its pages) instead of failing. */
+  reuse?: boolean;
 }
 
 export interface GordianRuntimeOptions {
@@ -76,6 +90,7 @@ export class TaskSession {
   private readonly pageMap = new Map<string, GordianPage>();
   private readonly tabIdByLabel = new Map<string, string>();
   private pageSeq = 0;
+  private finished = false;
 
   constructor(params: {
     taskId: string;
@@ -109,6 +124,14 @@ export class TaskSession {
     return this.lease.browserContextId;
   }
 
+  get isFinished(): boolean {
+    return this.finished;
+  }
+
+  labels(): string[] {
+    return [...this.pageMap.keys()];
+  }
+
   async attachExistingTab(tab: TabInfo): Promise<GordianPage> {
     const attached = await this.cdp.send<{ sessionId: string }>("Target.attachToTarget", {
       targetId: tab.targetId,
@@ -122,7 +145,8 @@ export class TaskSession {
       targetId: tab.targetId,
       browserContextId: this.lease.browserContextId,
       label,
-      permissionEngine: this.permissions
+      permissionEngine: this.permissions,
+      bridge: { tabId: tab.tabId, daemon: this.daemon }
     };
     if (this.lease.downloadDir !== undefined) {
       pageOpts.downloadDir = this.lease.downloadDir;
@@ -156,6 +180,47 @@ export class TaskSession {
 
   page(label: string): GordianPage | undefined {
     return this.pageMap.get(label);
+  }
+
+  /**
+   * Re-reads this space's tabs: attaches tabs opened by the page itself (target=_blank,
+   * window.open) under their browser labels and drops pages whose tab is gone.
+   */
+  async syncPages(): Promise<GordianPage[]> {
+    const { tabs } = await this.daemon.controlRequest<{ tabs: TabInfo[] }>(
+      "GET",
+      `/v1/tabs?spaceId=${encodeURIComponent(this.spaceId)}`
+    );
+    const live = new Set(tabs.map((t) => t.label));
+    for (const label of [...this.pageMap.keys()]) {
+      if (!live.has(label)) {
+        this.pageMap.delete(label);
+        this.tabIdByLabel.delete(label);
+      }
+    }
+    for (const tab of tabs) {
+      if (!this.pageMap.has(tab.label)) {
+        await this.attachExistingTab(tab);
+      }
+    }
+    return this.pages();
+  }
+
+  /** Runs `trigger` (optional) and resolves with the first tab that appears in this space after it. */
+  async waitForPopup(trigger?: () => Promise<unknown>, timeoutMs = POPUP_TIMEOUT_MS): Promise<GordianPage> {
+    const listTabs = async (): Promise<TabInfo[]> =>
+      (await this.daemon.controlRequest<{ tabs: TabInfo[] }>("GET", `/v1/tabs?spaceId=${encodeURIComponent(this.spaceId)}`)).tabs;
+    const known = new Set((await listTabs()).map((t) => t.tabId));
+    if (trigger) await trigger();
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const fresh = (await listTabs()).find((t) => !known.has(t.tabId));
+      if (fresh) {
+        return this.pageMap.get(fresh.label) ?? (await this.attachExistingTab(fresh));
+      }
+      await new Promise((r) => setTimeout(r, POPUP_POLL_MS));
+    }
+    throw new Error(`No new page opened in "${this.name}" within ${timeoutMs}ms.`);
   }
 
   pages(): GordianPage[] {
@@ -213,11 +278,7 @@ export class TaskSession {
         };
 
     // Bring this TaskSpace directly into human control inside Gordian.app.
-    await this.daemon
-      .controlRequest("POST", `/v1/taskspaces/${encodeURIComponent(this.spaceId)}/ownership`, {
-        ownership: "human"
-      })
-      .catch(() => undefined);
+    await this.setOwnership("human");
 
     return this.takeover.suspendForTakeover({
       taskId: this.taskId,
@@ -230,33 +291,65 @@ export class TaskSession {
 
   async resume(ticketId: string, note?: string): Promise<TakeoverTicket> {
     const ticket = this.takeover.resumeTicket(ticketId, note);
-    await this.daemon
-      .controlRequest("POST", `/v1/taskspaces/${encodeURIComponent(this.spaceId)}/ownership`, {
-        ownership: "agent"
-      })
-      .catch(() => undefined);
+    await this.setOwnership("agent");
     return ticket;
   }
 
   async waitForTakeover(ticketId: string, timeoutMs?: number): Promise<TakeoverTicket> {
     const ticket = await this.takeover.waitForResolution(ticketId, timeoutMs);
     if (ticket.status === "resumed") {
-      await this.daemon
-        .controlRequest("POST", `/v1/taskspaces/${encodeURIComponent(this.spaceId)}/ownership`, {
-          ownership: "agent"
-        })
-        .catch(() => undefined);
+      await this.setOwnership("agent");
     }
     return ticket;
   }
 
-  async finish(options: { keep?: boolean } = {}): Promise<void> {
+  async setOwnership(ownership: "agent" | "human"): Promise<TaskSpaceInfo> {
+    const res = await this.daemon.controlRequest<{ taskSpace: TaskSpaceInfo }>(
+      "POST",
+      `/v1/taskspaces/${encodeURIComponent(this.spaceId)}/ownership`,
+      { ownership }
+    );
+    return res.taskSpace;
+  }
+
+  /**
+   * Closes the space (or, with `keep: [labels]`, every page not listed). Idempotent; a space the
+   * human already closed counts as finished, every other failure is thrown.
+   */
+  async finish(options: FinishTaskOptions = {}): Promise<void> {
+    if (this.finished || options.keep === true) {
+      return;
+    }
+    if (Array.isArray(options.keep)) {
+      await this.closePagesExcept(options.keep);
+      return;
+    }
+    try {
+      await this.daemon.controlRequest("DELETE", `/v1/taskspaces/${encodeURIComponent(this.spaceId)}`);
+    } catch (err) {
+      if (!isNotFound(err)) {
+        throw new Error(`Could not close task space "${this.name}": ${(err as Error).message}`);
+      }
+    }
+    this.finished = true;
     this.pageMap.clear();
     this.tabIdByLabel.clear();
-    if (!options.keep) {
-      await this.daemon
-        .controlRequest("DELETE", `/v1/taskspaces/${encodeURIComponent(this.spaceId)}`)
-        .catch(() => undefined);
+  }
+
+  private async closePagesExcept(keep: readonly string[]): Promise<void> {
+    for (const [label, tabId] of [...this.tabIdByLabel]) {
+      if (keep.includes(label)) {
+        continue;
+      }
+      try {
+        await this.daemon.controlRequest("DELETE", `/v1/tabs/${encodeURIComponent(tabId)}`);
+      } catch (err) {
+        if (!isNotFound(err)) {
+          throw new Error(`Could not close page ${label} of "${this.name}": ${(err as Error).message}`);
+        }
+      }
+      this.pageMap.delete(label);
+      this.tabIdByLabel.delete(label);
     }
   }
 }
@@ -302,14 +395,14 @@ export class GordianRuntime {
   }
 
   async start(): Promise<void> {
-    const state = await this.daemon.start();
+    await this.daemon.start();
     const cdp = await this.daemon.getClient();
-    await cdp.send("Target.setDiscoverTargets", { discover: true }).catch(() => undefined);
+    await cdp.send("Target.setDiscoverTargets", { discover: true }).catch((err: unknown) => {
+      // Only popup tracking depends on discovery; page control keeps working without it.
+      warn("Target discovery unavailable", err);
+    });
     if (!this.isolation) {
       this.isolation = new ContextIsolationManager(cdp, this.registry);
-    }
-    if (!this.registry.get("profile") && existsSync(path.join(state.userDataDir, "gordian-cookies.json"))) {
-      await this.registerImportedProfileTemplate(state.userDataDir, "profile");
     }
     if (this.enableTakeoverServer && !this.takeoverServer) {
       this.takeoverServer = new TakeoverServer({
@@ -346,68 +439,121 @@ export class GordianRuntime {
     return this.extensionReport;
   }
 
-  async registerImportedProfileTemplate(
-    profileDir: string,
-    templateId: string
-  ): Promise<number> {
-    const cookieFile = path.join(profileDir, "gordian-cookies.json");
-    if (!existsSync(cookieFile)) {
-      return 0;
-    }
-    const cookies = JSON.parse(await readFile(cookieFile, "utf8")) as SeedCookie[];
-    this.registry.register({
-      id: templateId,
-      version: 1,
-      createdAt: new Date().toISOString(),
-      cookies
-    });
-    return cookies.length;
-  }
-
   async createTask(options: CreateTaskOptions = {}): Promise<TaskSession> {
     await this.start();
-    const cdp = await this.daemon.getClient();
-    const isolation = this.isolation!;
-
-    const taskId = options.taskId ?? `task_${randomUUID().slice(0, 8)}`;
-    const name = options.name ?? taskId;
-    const downloadDir =
-      options.downloadDir ?? path.join(this.daemon.stateDir, "downloads", taskId);
+    if (options.name) {
+      const existing = await this.findTaskSpace(options.name);
+      if (existing) {
+        if (!options.reuse) {
+          throw new Error(
+            `Task space "${options.name}" already exists; pass reuse: true to attach to it.`
+          );
+        }
+        return this.attachTask(existing.taskSpace.spaceId, options);
+      }
+    }
 
     const created = await this.daemon.controlRequest<{
       taskSpace: TaskSpaceInfo;
       tab: TabInfo;
     }>("POST", "/v1/taskspaces", {
-      name,
+      ...(options.name !== undefined ? { name: options.name } : {}),
       ...(options.profileId !== undefined ? { profileId: options.profileId } : {}),
       isolated: options.isolated ?? false,
       activate: options.activate ?? false,
       initialUrl: "about:blank"
     });
 
+    const session = await this.buildSession(created.taskSpace, options);
+    await session.attachExistingTab(created.tab);
+    return session;
+  }
+
+  /**
+   * Re-attaches to a live space by name or id, rebuilding every page under the label the
+   * browser assigned it (p1, p2, ...), so a later process continues where an earlier one stopped.
+   */
+  async attachTask(
+    nameOrId: string,
+    options: Omit<CreateTaskOptions, "name" | "reuse" | "isolated" | "profileId"> = {}
+  ): Promise<TaskSession> {
+    await this.start();
+    const found = await this.findTaskSpace(nameOrId);
+    if (!found) {
+      throw new Error(`Task space not found: ${nameOrId}`);
+    }
+    const live = [...this.tasks.values()].find(
+      (t) => t.spaceId === found.taskSpace.spaceId && !t.isFinished
+    );
+    if (live) {
+      return live;
+    }
+    const session = await this.buildSession(found.taskSpace, options);
+    for (const tab of found.tabs) {
+      try {
+        await session.attachExistingTab(tab);
+      } catch (err) {
+        warn(`Skipping page ${tab.label} of "${found.taskSpace.name}" (could not attach)`, err);
+      }
+    }
+    if (options.activate) {
+      await this.daemon.controlRequest(
+        "POST",
+        `/v1/taskspaces/${encodeURIComponent(found.taskSpace.spaceId)}/activate`
+      );
+    }
+    return session;
+  }
+
+  async findTaskSpace(
+    nameOrId: string
+  ): Promise<{ taskSpace: TaskSpaceInfo; tabs: TabInfo[] } | undefined> {
+    try {
+      return await this.daemon.controlRequest<{ taskSpace: TaskSpaceInfo; tabs: TabInfo[] }>(
+        "GET",
+        `/v1/taskspaces/${encodeURIComponent(nameOrId)}`
+      );
+    } catch (err) {
+      if (isNotFound(err)) {
+        return undefined;
+      }
+      throw err;
+    }
+  }
+
+  async listTaskSpaces(): Promise<TaskSpaceInfo[]> {
+    const res = await this.daemon.controlRequest<{ taskSpaces: TaskSpaceInfo[] }>(
+      "GET",
+      "/v1/taskspaces"
+    );
+    return res.taskSpaces;
+  }
+
+  private async buildSession(
+    taskSpace: TaskSpaceInfo,
+    options: Pick<CreateTaskOptions, "taskId" | "downloadDir" | "templateId" | "permissionMatrix" | "stealth">
+  ): Promise<TaskSession> {
+    const cdp = await this.daemon.getClient();
+    const taskId = options.taskId ?? `task_${randomUUID().slice(0, 8)}`;
     const lease: TaskContextLease = {
       taskId,
-      browserContextId: created.taskSpace.partition,
-      downloadDir,
-      createdAt: created.taskSpace.createdAt,
+      browserContextId: taskSpace.partition,
+      downloadDir: options.downloadDir ?? path.join(this.daemon.stateDir, "downloads", taskId),
+      createdAt: taskSpace.createdAt,
       status: "active",
       ...(options.templateId !== undefined ? { templateId: options.templateId } : {})
     };
 
-    const permissionEngine = new PermissionPolicyEngine(
-      options.permissionMatrix ?? this.defaultPermissions
-    );
-
     const sessionParams: ConstructorParameters<typeof TaskSession>[0] = {
       taskId,
-      spaceId: created.taskSpace.spaceId,
-      name: created.taskSpace.name,
-      profileId: created.taskSpace.profileId,
+      spaceId: taskSpace.spaceId,
+      name: taskSpace.name,
+      profileId: taskSpace.profileId,
       lease,
       daemon: this.daemon,
       cdp,
-      isolation,
-      permissions: permissionEngine,
+      isolation: this.isolation!,
+      permissions: new PermissionPolicyEngine(options.permissionMatrix ?? this.defaultPermissions),
       takeover: this.takeover,
       remoteBaseUrl: this.remoteTakeoverBaseUrl
     };
@@ -416,15 +562,6 @@ export class GordianRuntime {
     }
 
     const session = new TaskSession(sessionParams);
-    const initialPage = await session.attachExistingTab(created.tab);
-
-    if (options.templateId) {
-      const template = this.registry.get(options.templateId);
-      if (template && template.cookies.length > 0) {
-        await session.injectCookies(initialPage, template.cookies);
-      }
-    }
-
     this.tasks.set(taskId, session);
     return session;
   }
@@ -437,17 +574,34 @@ export class GordianRuntime {
     return [...this.tasks.values()];
   }
 
+  /** Closes this process's connection but leaves the app and every task space running. */
+  async disconnect(): Promise<void> {
+    await this.stopTakeoverServer();
+    this.tasks.clear();
+    this.isolation = undefined;
+    await this.daemon.disconnect();
+  }
+
+  /** Finishes every unfinished task, stops the app, then reports all failures together. */
   async close(): Promise<void> {
-    if (this.takeoverServer) {
-      await this.takeoverServer.stop().catch(() => undefined);
-      this.takeoverServer = undefined;
-    }
+    const failures: unknown[] = [];
+    await this.stopTakeoverServer().catch((err: unknown) => failures.push(err));
     for (const task of [...this.tasks.values()]) {
-      await task.finish().catch(() => undefined);
+      await task.finish().catch((err: unknown) => failures.push(err));
     }
     this.tasks.clear();
     this.isolation = undefined;
     this.extensionsInitialized = false;
-    await this.daemon.stop();
+    await this.daemon.stop().catch((err: unknown) => failures.push(err));
+    if (failures.length > 0) {
+      const detail = failures.map((f) => (f instanceof Error ? f.message : String(f))).join("; ");
+      throw new AggregateError(failures, `GordianRuntime.close failed: ${detail}`);
+    }
+  }
+
+  private async stopTakeoverServer(): Promise<void> {
+    const server = this.takeoverServer;
+    this.takeoverServer = undefined;
+    await server?.stop();
   }
 }

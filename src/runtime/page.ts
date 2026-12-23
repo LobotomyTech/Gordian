@@ -1,6 +1,6 @@
 import { copyFile, mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { WebSocketCdpClient } from "../cdp/client.js";
+import type { CdpSendOptions, WebSocketCdpClient } from "../cdp/client.js";
 import {
   AccessibilitySnapshotBuilder,
   type AccessibilitySnapshot,
@@ -9,6 +9,58 @@ import {
 } from "../snapshot/ax-snapshot.js";
 import { applyCdpStealth, DEFAULT_STEALTH_PROFILE, type StealthProfile } from "../stealth/cdp-stealth.js";
 import { PermissionPolicyEngine } from "../permissions/policy.js";
+import {
+  DialogOpenError,
+  PageClosedError,
+  PageCrashedError,
+  SelectorSyntaxError,
+  dialogFromApproval,
+  listTabApprovals,
+  resolveApproval,
+  resolveExistingFiles,
+  waitForFileChooserApproval,
+  waitForTabApproval,
+  waitForTabDownload,
+  type DialogInfo,
+  type PageControlBridge
+} from "./page-bridge.js";
+import { DEFAULT_NAVIGATION_TIMEOUT_MS, resolveTimeoutMs, warn } from "./timeouts.js";
+
+export {
+  DialogOpenError,
+  PageClosedError,
+  PageCrashedError,
+  SelectorSyntaxError,
+  type DialogInfo,
+  type PageControlBridge
+} from "./page-bridge.js";
+
+/** Commands that still complete while a JS dialog blocks the renderer. */
+const DIALOG_SAFE_METHODS = new Set(["Page.handleJavaScriptDialog", "Page.crash"]);
+/** Commands that bring a crashed renderer back. */
+const CRASH_RECOVERY_METHODS = new Set(["Page.navigate", "Page.reload", "Page.crash"]);
+/** Page.enable stalls while a dialog this session never saw is open; fail fast instead. */
+const PAGE_ATTACH_TIMEOUT_MS = 5_000;
+/** How long click keeps retrying a covered/disabled/hidden element. */
+const DEFAULT_ACTION_TIMEOUT_MS = 5_000;
+const ACTION_RETRY_MS = 100;
+const EVALUATE_TIMEOUT_SLACK_MS = 500;
+const ISOLATED_WORLD_NAME = "gordian-query";
+
+export interface NavigationResult {
+  /** HTTP status of the document response (0 when not applicable, e.g. about:blank). */
+  status: number;
+  url: string;
+}
+
+export interface ClickOptions {
+  clickCount?: number;
+  button?: "left" | "right" | "middle";
+  /** Retry budget while the element is covered, disabled or hidden. */
+  timeoutMs?: number;
+  /** Skip the actionability checks. */
+  force?: boolean;
+}
 
 export interface GordianPageOptions {
   cdp: WebSocketCdpClient;
@@ -16,9 +68,12 @@ export interface GordianPageOptions {
   targetId: string;
   browserContextId: string;
   label: string;
+  /** @deprecated Downloads are saved by the desktop app; see waitForDownload({ saveAs }). */
   downloadDir?: string;
   permissionEngine?: PermissionPolicyEngine;
   stealth?: StealthProfile | false;
+  /** Control-API access for dialogs/downloads/file choosers handled by the desktop app. */
+  bridge?: PageControlBridge;
 }
 
 export interface SnapshotOptions {
@@ -51,6 +106,8 @@ export interface FileChooserHandle {
   mode: string;
   backendNodeId?: number;
   setFiles(files: string | readonly string[]): Promise<void>;
+  /** Closes the chooser without selecting files. */
+  cancel?(): Promise<void>;
 }
 
 export interface PageFetchOptions {
@@ -69,13 +126,6 @@ export interface PageFetchResult {
   body: string;
 }
 
-export interface DialogInfo {
-  type: string;
-  message: string;
-  defaultPrompt?: string;
-  url: string;
-}
-
 export interface PersistedRefEntry {
   ref: string;
   axNodeId: string;
@@ -87,7 +137,8 @@ export interface PersistedRefEntry {
 
 export interface WaitForSelectorOptions {
   timeoutMs?: number;
-  state?: "attached" | "visible";
+  /** attached/detached: present in the DOM or not; visible/hidden: rendered or not (or absent). */
+  state?: "attached" | "detached" | "visible" | "hidden";
 }
 
 interface FrameTreeNode {
@@ -137,23 +188,33 @@ interface ElementCoordinates {
  */
 export class GordianPage {
   readonly cdp: WebSocketCdpClient;
-  readonly sessionId: string;
   readonly targetId: string;
   readonly browserContextId: string;
   readonly label: string;
 
-  private readonly downloadDir: string | undefined;
   private readonly permissionEngine: PermissionPolicyEngine;
   private readonly stealth: StealthProfile | false;
   private readonly snapshotBuilder = new AccessibilitySnapshotBuilder();
   private lastSnapshot: AccessibilitySnapshot | undefined;
   private pendingDialog: DialogInfo | undefined;
+  private dialogSessionId: string | undefined;
   private initialized = false;
   private mainFrameId: string | undefined;
   private focusedSessionId: string | undefined;
   private focusedElement: ResolvedElement | undefined;
   private readonly frameMap = new Map<string, FrameSessionEntry>();
   private readonly oopifSessions = new Map<string, { targetId: string; sessionId: string }>();
+  /** frameId -> isolated-world context used to run selector queries in same-process child frames. */
+  private readonly frameContexts = new Map<string, number>();
+  private readonly bridge: PageControlBridge | undefined;
+  private currentSessionId: string;
+  private attachedGeneration: number;
+  private reattaching: Promise<void> | undefined;
+  private listenersInstalled = false;
+  private crashed = false;
+  private closed = false;
+  /** Rejecters of in-flight commands, fired when a dialog opens or the renderer crashes. */
+  private readonly interrupters = new Set<(err: Error) => void>();
 
   readonly mouse: {
     click: (x: number, y: number, options?: { clickCount?: number; button?: "left" | "right" | "middle" }) => Promise<void>;
@@ -174,11 +235,12 @@ export class GordianPage {
 
   constructor(options: GordianPageOptions) {
     this.cdp = options.cdp;
-    this.sessionId = options.sessionId;
+    this.currentSessionId = options.sessionId;
+    this.attachedGeneration = options.cdp.generation;
+    this.bridge = options.bridge;
     this.targetId = options.targetId;
     this.browserContextId = options.browserContextId;
     this.label = options.label;
-    this.downloadDir = options.downloadDir;
     this.permissionEngine = options.permissionEngine ?? new PermissionPolicyEngine();
     this.stealth = options.stealth === undefined ? DEFAULT_STEALTH_PROFILE : options.stealth;
 
@@ -274,33 +336,32 @@ export class GordianPage {
     };
   }
 
+  /** CDP session of the page; changes when the page re-attaches after a dropped connection. */
+  get sessionId(): string {
+    return this.currentSessionId;
+  }
+
+  get isCrashed(): boolean {
+    return this.crashed;
+  }
+
+  get pendingDialogInfo(): DialogInfo | undefined {
+    return this.pendingDialog;
+  }
+
   async init(): Promise<void> {
     if (this.initialized) {
       return;
     }
+    this.installListeners();
     // Enable Page/DOM/Accessibility ONLY — intentionally omit Runtime.enable for stealth.
-    await this.send("Page.enable");
+    try {
+      await this.send("Page.enable", undefined, { timeoutMs: PAGE_ATTACH_TIMEOUT_MS });
+    } catch (err) {
+      throw await this.explainStalledAttach(err);
+    }
     await this.send("DOM.enable");
     await this.send("Accessibility.enable");
-
-    this.cdp.on("Page.javascriptDialogOpening", (params, sid) => {
-      if (sid === this.sessionId) {
-        const info: DialogInfo = {
-          type: String(params.type ?? "alert"),
-          message: String(params.message ?? ""),
-          url: String(params.url ?? "")
-        };
-        if (typeof params.defaultPrompt === "string") {
-          info.defaultPrompt = params.defaultPrompt;
-        }
-        this.pendingDialog = info;
-      }
-    });
-    this.cdp.on("Page.javascriptDialogClosed", (_params, sid) => {
-      if (sid === this.sessionId) {
-        this.pendingDialog = undefined;
-      }
-    });
 
     if (this.stealth !== false) {
       await applyCdpStealth(this.cdp, this.stealth, this.sessionId);
@@ -308,11 +369,142 @@ export class GordianPage {
     this.initialized = true;
   }
 
+  /** A stalled Page.enable almost always means a dialog this session never saw is open. */
+  private async explainStalledAttach(err: unknown): Promise<Error> {
+    if (!(err instanceof Error) || !err.message.startsWith("CDP timeout") || !this.bridge) {
+      return err instanceof Error ? err : new Error(String(err));
+    }
+    const [dialog] = await listTabApprovals(this.bridge, "dialog");
+    if (dialog) {
+      return new DialogOpenError(dialogFromApproval(dialog));
+    }
+    return new Error(
+      `Page ${this.label} is not responding (a dialog or a busy script may be blocking it): ${err.message}`
+    );
+  }
+
+  private isOwnSession(sid: string | undefined): boolean {
+    if (sid === this.currentSessionId) return true;
+    for (const entry of this.oopifSessions.values()) {
+      if (entry.sessionId === sid) return true;
+    }
+    return false;
+  }
+
+  private interruptAll(err: Error): void {
+    for (const interrupt of [...this.interrupters]) {
+      interrupt(err);
+    }
+  }
+
+  private installListeners(): void {
+    if (this.listenersInstalled) {
+      return;
+    }
+    this.listenersInstalled = true;
+    this.cdp.on("Page.javascriptDialogOpening", (params, sid) => {
+      if (!this.isOwnSession(sid)) return;
+      const info: DialogInfo = {
+        type: String(params.type ?? "alert"),
+        message: String(params.message ?? ""),
+        url: String(params.url ?? "")
+      };
+      if (typeof params.defaultPrompt === "string") {
+        info.defaultPrompt = params.defaultPrompt;
+      }
+      this.pendingDialog = info;
+      this.dialogSessionId = sid;
+      this.interruptAll(new DialogOpenError(info));
+    });
+    this.cdp.on("Page.javascriptDialogClosed", (_params, sid) => {
+      if (this.isOwnSession(sid)) {
+        this.pendingDialog = undefined;
+        this.dialogSessionId = undefined;
+      }
+    });
+    this.cdp.on("Inspector.targetCrashed", (_params, sid) => {
+      if (sid !== this.currentSessionId) return;
+      this.crashed = true;
+      this.pendingDialog = undefined;
+      this.interruptAll(new PageCrashedError(this.label));
+    });
+    this.cdp.on("Inspector.targetReloadedAfterCrash", (_params, sid) => {
+      if (sid === this.currentSessionId) this.crashed = false;
+    });
+    this.cdp.on("Target.detachedFromTarget", (params) => {
+      const sid = params.sessionId as string | undefined;
+      if (sid === this.currentSessionId) {
+        this.closed = true;
+        this.interruptAll(new PageClosedError(this.label));
+        return;
+      }
+      this.forgetOopifSession(sid);
+    });
+  }
+
+  /** Drops a detached iframe session so lookups never target it again. */
+  private forgetOopifSession(sid: string | undefined): void {
+    for (const [targetId, entry] of this.oopifSessions) {
+      if (entry.sessionId !== sid) continue;
+      this.oopifSessions.delete(targetId);
+      for (const [frameId, frame] of this.frameMap) {
+        if (frame.cdpSessionId === sid) this.frameMap.delete(frameId);
+      }
+      if (this.focusedSessionId === sid) {
+        this.focusedSessionId = undefined;
+        this.focusedElement = undefined;
+      }
+    }
+  }
+
+  /**
+   * After the browser WebSocket reconnects every old session id is gone; re-attach to the same
+   * target under a fresh session (or report the page closed) instead of failing with
+   * "Session with given id not found".
+   */
+  private async ensureAttached(): Promise<void> {
+    if (this.closed) {
+      throw new PageClosedError(this.label);
+    }
+    if (!this.cdp.isConnected) {
+      await this.cdp.connect();
+    }
+    if (this.cdp.generation === this.attachedGeneration) {
+      return;
+    }
+    this.reattaching ??= this.reattach().finally(() => {
+      this.reattaching = undefined;
+    });
+    await this.reattaching;
+  }
+
+  private async reattach(): Promise<void> {
+    let sessionId: string;
+    try {
+      ({ sessionId } = await this.cdp.send<{ sessionId: string }>("Target.attachToTarget", {
+        targetId: this.targetId,
+        flatten: true
+      }));
+    } catch (err) {
+      this.closed = true;
+      throw new PageClosedError(this.label, `could not re-attach after reconnecting (${(err as Error).message})`);
+    }
+    this.currentSessionId = sessionId;
+    this.attachedGeneration = this.cdp.generation;
+    this.oopifSessions.clear();
+    this.resetFrameState();
+    this.pendingDialog = undefined;
+    this.crashed = false;
+    this.initialized = false;
+    await this.init();
+  }
+
   async send<TResult = unknown>(
     method: string,
-    params?: Record<string, unknown>
+    params?: Record<string, unknown>,
+    options: CdpSendOptions = {}
   ): Promise<TResult> {
-    return this.cdp.send<TResult>(method, params, this.sessionId);
+    return this.dispatch<TResult>(undefined, method, params, options);
   }
 
   private async sendToSession<TResult = unknown>(
@@ -320,7 +512,51 @@ export class GordianPage {
     method: string,
     params?: Record<string, unknown>
   ): Promise<TResult> {
-    return this.cdp.send<TResult>(method, params, sessionId);
+    return this.dispatch<TResult>(sessionId, method, params);
+  }
+
+  /**
+   * Every page command goes through here so a JS dialog or renderer crash fails it immediately
+   * with a typed error instead of letting it sit until the CDP timeout.
+   */
+  private async dispatch<TResult>(
+    sessionId: string | undefined,
+    method: string,
+    params: Record<string, unknown> | undefined,
+    options: CdpSendOptions = {}
+  ): Promise<TResult> {
+    await this.ensureAttached();
+    if (this.crashed && !CRASH_RECOVERY_METHODS.has(method)) {
+      throw new PageCrashedError(this.label);
+    }
+    if (this.pendingDialog && !DIALOG_SAFE_METHODS.has(method)) {
+      throw new DialogOpenError(this.pendingDialog);
+    }
+    const op = this.cdp.send<TResult>(method, params, sessionId ?? this.currentSessionId, options);
+    if (DIALOG_SAFE_METHODS.has(method)) {
+      return op.catch((err: unknown) => {
+        throw this.translateCdpError(err);
+      });
+    }
+    return this.interruptible(op);
+  }
+
+  /** Races `op` against dialogs/crashes/closure of this page. */
+  private interruptible<T>(op: Promise<T>): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const interrupt = (err: Error): void => reject(err);
+      this.interrupters.add(interrupt);
+      op.then(resolve, (err: unknown) => reject(this.translateCdpError(err))).finally(() =>
+        this.interrupters.delete(interrupt)
+      );
+    });
+  }
+
+  private translateCdpError(err: unknown): Error {
+    const error = err instanceof Error ? err : new Error(String(err));
+    if (this.crashed || /the tab crashed/.test(error.message)) return new PageCrashedError(this.label);
+    if (this.closed || /the tab was closed/.test(error.message)) return new PageClosedError(this.label);
+    return error;
   }
 
   private async sendToFocused<TResult = unknown>(
@@ -328,7 +564,7 @@ export class GordianPage {
     params?: Record<string, unknown>
   ): Promise<TResult> {
     const sessionId = await this.resolveFocusedSessionId();
-    return this.cdp.send<TResult>(method, params, sessionId);
+    return this.dispatch<TResult>(sessionId, method, params);
   }
 
   private async resolveFocusedSessionId(): Promise<string> {
@@ -336,7 +572,7 @@ export class GordianPage {
       return this.focusedSessionId;
     }
     if (this.frameMap.size === 0) {
-      await this.refreshFrameMap().catch(() => undefined);
+      await this.refreshFrameMap().catch(rethrowFatalPageError);
     }
     if (this.oopifSessions.size === 0) {
       return this.sessionId;
@@ -368,7 +604,7 @@ export class GordianPage {
           return active && active.tagName === "IFRAME" ? active : null;
         })()`,
         returnByValue: false
-      }).catch(() => undefined);
+      }).catch(rethrowFatalPageError);
 
       const iframeObjectId = activeEval?.result?.objectId;
       if (!iframeObjectId) {
@@ -377,7 +613,7 @@ export class GordianPage {
 
       const described = await this.sendToSession<{
         node?: { backendNodeId?: number };
-      }>(currentSessionId, "DOM.describeNode", { objectId: iframeObjectId }).catch(() => undefined);
+      }>(currentSessionId, "DOM.describeNode", { objectId: iframeObjectId }).catch(rethrowFatalPageError);
       const ownerBackendId = described?.node?.backendNodeId;
       if (ownerBackendId === undefined) {
         break;
@@ -395,7 +631,8 @@ export class GordianPage {
             matchedSessionId = entry.sessionId;
             break;
           }
-        } catch {
+        } catch (err) {
+          rethrowFatalPageError(err);
           // Non-child OOPIFs ignore getFrameOwner errors on this parent session.
         }
       }
@@ -411,12 +648,21 @@ export class GordianPage {
     return currentSessionId;
   }
 
+  /** Called after cross-document navigation: every frame, iframe session and context is new. */
   private resetFrameState(): void {
     this.lastSnapshot = undefined;
     this.mainFrameId = undefined;
     this.focusedSessionId = undefined;
     this.focusedElement = undefined;
     this.frameMap.clear();
+    this.frameContexts.clear();
+    for (const entry of this.oopifSessions.values()) {
+      this.cdp.send("Target.detachFromTarget", { sessionId: entry.sessionId }).catch((err: unknown) => {
+        // The iframe target usually died with the navigation; nothing is left to clean up.
+        if (!/not found|No session/i.test((err as Error).message)) warn("Could not detach iframe session", err);
+      });
+    }
+    this.oopifSessions.clear();
   }
 
   async cdpCommand<TResult = unknown>(
@@ -426,39 +672,87 @@ export class GordianPage {
     return this.send<TResult>(method, params);
   }
 
-  async goto(url: string, options: { timeoutMs?: number; waitUntil?: "load" | "domcontentloaded" } = {}): Promise<void> {
+  async goto(
+    url: string,
+    options: { timeoutMs?: number; waitUntil?: "load" | "domcontentloaded" } = {}
+  ): Promise<NavigationResult> {
     await this.init();
     await this.applyPermissionsForUrl(url);
 
-    const timeoutMs = options.timeoutMs ?? 30_000;
+    const timeoutMs = resolveTimeoutMs(options.timeoutMs, DEFAULT_NAVIGATION_TIMEOUT_MS);
     const waitEvent =
       options.waitUntil === "domcontentloaded"
         ? "Page.domContentEventFired"
         : "Page.loadEventFired";
 
-    const loadPromise = this.cdp.waitForEvent(
-      waitEvent,
-      (_params, sid) => sid === this.sessionId,
-      timeoutMs
-    );
-
-    const nav = await this.send<{ errorText?: string }>("Page.navigate", { url });
-    if (nav.errorText) {
-      throw new Error(`Navigation failed for ${url}: ${nav.errorText}`);
-    }
-    await loadPromise;
-    this.resetFrameState();
+    return this.runNavigation(waitEvent, timeoutMs, `loading ${url}`, async () => {
+      const nav = await this.send<{ errorText?: string; loaderId?: string }>(
+        "Page.navigate",
+        { url },
+        { timeoutMs }
+      );
+      if (nav.errorText) {
+        throw new Error(`Navigation failed for ${url}: ${nav.errorText}`);
+      }
+      // No loaderId: same-document (hash/history) navigation; no load event will follow.
+      return nav.loaderId === undefined ? "same-document" : "document";
+    });
   }
 
-  async reload(timeoutMs = 30_000): Promise<void> {
-    const loadPromise = this.cdp.waitForEvent(
-      "Page.loadEventFired",
-      (_params, sid) => sid === this.sessionId,
-      timeoutMs
+  async reload(timeoutMs?: number): Promise<NavigationResult> {
+    const budget = resolveTimeoutMs(timeoutMs, DEFAULT_NAVIGATION_TIMEOUT_MS);
+    return this.runNavigation("Page.loadEventFired", budget, "reloading", async () => {
+      await this.send("Page.reload", undefined, { timeoutMs: budget });
+      return "document";
+    });
+  }
+
+  /**
+   * Arms the completion waits before triggering navigation (so a fast load is not missed),
+   * bounds the whole thing by `timeoutMs`, stops the load on timeout, and never leaves an
+   * unhandled rejection behind. A dialog or crash during loading fails it immediately.
+   */
+  private async runNavigation(
+    waitEvent: string,
+    timeoutMs: number,
+    what: string,
+    trigger: () => Promise<"document" | "same-document">
+  ): Promise<NavigationResult> {
+    const deadline = Date.now() + timeoutMs;
+    const abort = new AbortController();
+    const forSession = (_params: unknown, sid?: string): boolean => sid === this.currentSessionId;
+    const waitOpts = { sessionId: this.currentSessionId, signal: abort.signal };
+    // Settle both waits into values now: only the one matching the navigation kind is awaited,
+    // and the other must not surface later as an unhandled rejection.
+    const outcome = (wait: Promise<unknown>): Promise<Error | undefined> =>
+      wait.then(
+        () => undefined,
+        (err: unknown) => (err instanceof Error ? err : new Error(String(err)))
+      );
+    const loaded = outcome(this.cdp.waitForEvent(waitEvent, forSession, timeoutMs, waitOpts));
+    const inDocument = outcome(
+      this.cdp.waitForEvent("Page.navigatedWithinDocument", forSession, timeoutMs, waitOpts)
     );
-    await this.send("Page.reload");
-    await loadPromise;
+    this.crashed = false;
+    try {
+      const kind = await trigger();
+      const failure = await this.interruptible(kind === "document" ? loaded : inDocument);
+      if (failure) throw failure;
+    } catch (err) {
+      const timedOut = Date.now() >= deadline || (err instanceof Error && /^(CDP timeout|Timed out)/.test(err.message));
+      if (!timedOut) throw err;
+      await this.send("Page.stopLoading").catch((stopErr: unknown) => warn("Could not stop the stalled load", stopErr));
+      throw new Error(`Timed out after ${timeoutMs}ms ${what} (page did not finish loading).`);
+    } finally {
+      abort.abort();
+    }
     this.resetFrameState();
+    return this.evaluate<NavigationResult>(() => {
+      const entry = performance.getEntriesByType("navigation")[0] as
+        | (PerformanceEntry & { responseStatus?: number })
+        | undefined;
+      return { status: entry?.responseStatus ?? 0, url: location.href };
+    });
   }
 
   async url(): Promise<string> {
@@ -592,33 +886,44 @@ export class GordianPage {
     const deadline = Date.now() + timeoutMs;
 
     while (Date.now() < deadline) {
-      try {
-        const el = await this.resolveTarget(selector);
-        if (state === "attached") {
-          return;
-        }
-        const vis = await this.sendToSession<{ result?: { value?: boolean } }>(
-          el.cdpSessionId,
-          "Runtime.callFunctionOn",
-          {
-            objectId: el.objectId,
-            returnByValue: true,
-            functionDeclaration: `function() {
-              const style = window.getComputedStyle(this);
-              const r = this.getBoundingClientRect();
-              return style.display !== "none" && style.visibility !== "hidden" && (r.width > 0 || r.height > 0);
-            }`
-          }
-        );
-        if (vis.result?.value) {
-          return;
-        }
-      } catch {
-        // Retry until visible/attached or timeout.
+      const el = await this.tryResolveTarget(selector);
+      if (!el) {
+        if (state === "detached" || state === "hidden") return;
+      } else if (state === "attached") {
+        return;
+      } else if (state !== "detached") {
+        const visible = await this.isElementVisible(el);
+        if (visible === (state === "visible")) return;
       }
       await this.waitForTimeout(50);
     }
     throw new Error(`Timed out (${timeoutMs}ms) waiting for selector (${state}): ${selector}`);
+  }
+
+  /** Resolves a target, or undefined when nothing (or only a detached node) matches. */
+  private async tryResolveTarget(selector: string): Promise<ResolvedElement | undefined> {
+    try {
+      return await this.resolveTarget(selector);
+    } catch (err) {
+      if (err instanceof Error && /^(No element matched|Snapshot ref .* is detached)/.test(err.message)) {
+        return undefined;
+      }
+      throw err;
+    }
+  }
+
+  private async isElementVisible(el: ResolvedElement): Promise<boolean> {
+    const vis = await this.sendToSession<{ result?: { value?: boolean } }>(el.cdpSessionId, "Runtime.callFunctionOn", {
+      objectId: el.objectId,
+      returnByValue: true,
+      functionDeclaration: `function() {
+        if (!this.isConnected) return false;
+        const style = window.getComputedStyle(this);
+        const r = this.getBoundingClientRect();
+        return style.display !== "none" && style.visibility !== "hidden" && (r.width > 0 || r.height > 0);
+      }`
+    });
+    return vis.result?.value === true;
   }
 
   async waitForFunction<TArg = unknown>(
@@ -629,15 +934,24 @@ export class GordianPage {
     const timeoutMs = options.timeoutMs ?? 15_000;
     const pollMs = options.pollMs ?? 50;
     const deadline = Date.now() + timeoutMs;
+    const timedOut = (): Error => new Error(`Timed out (${timeoutMs}ms) waiting for predicate`);
 
     while (Date.now() < deadline) {
-      const ok = await this.evaluate<unknown>(fn as (a: unknown) => unknown, arg);
+      let ok: unknown;
+      try {
+        ok = await this.evaluate<unknown>(fn as (a: unknown) => unknown, arg, {
+          timeoutMs: Math.max(1, deadline - Date.now())
+        });
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith("Timed out")) throw timedOut();
+        throw err;
+      }
       if (ok) {
         return;
       }
       await this.waitForTimeout(pollMs);
     }
-    throw new Error(`Timed out (${timeoutMs}ms) waiting for predicate`);
+    throw timedOut();
   }
 
   /**
@@ -729,13 +1043,21 @@ export class GordianPage {
             }
           }
           combinedNodes.push(...prefixed);
-        } catch {
+        } catch (err) {
+          rethrowFatalPageError(err);
           // Cross-origin or detached transient frames may skip without aborting snapshot.
         }
       }
     }
 
-    const buildOpts: { includeSemanticText?: boolean; rootAxNodeId?: string } = {};
+    const buildOpts: {
+      includeSemanticText?: boolean;
+      rootAxNodeId?: string;
+      offscreenBackendIds?: ReadonlySet<number>;
+    } = {};
+    if (options.scope === "viewport") {
+      buildOpts.offscreenBackendIds = await this.collectOffscreenNodes();
+    }
     if (options.includeSemanticText !== undefined) {
       buildOpts.includeSemanticText = options.includeSemanticText;
     }
@@ -748,27 +1070,86 @@ export class GordianPage {
     return built;
   }
 
+  /**
+   * Main-document nodes whose layout box lies entirely outside the visual viewport. One
+   * DOMSnapshot call gives every layout box; nodes without a box (text runs, display:contents)
+   * are left in, and child-frame documents are judged by their iframe element.
+   */
+  private async collectOffscreenNodes(): Promise<Set<number>> {
+    const [snap, metrics] = await Promise.all([
+      this.send<{
+        documents: Array<{
+          nodes: { backendNodeId?: number[] };
+          layout: { nodeIndex: number[]; bounds: number[][] };
+        }>;
+      }>("DOMSnapshot.captureSnapshot", { computedStyles: [] }),
+      this.send<{ cssVisualViewport: { pageX: number; pageY: number; clientWidth: number; clientHeight: number } }>(
+        "Page.getLayoutMetrics"
+      )
+    ]);
+    const vp = metrics.cssVisualViewport;
+    const offscreen = new Set<number>();
+    const mainDoc = snap.documents[0];
+    if (!mainDoc) return offscreen;
+    const backendIds = mainDoc.nodes.backendNodeId ?? [];
+    mainDoc.layout.nodeIndex.forEach((nodeIdx, i) => {
+      const [x = 0, y = 0, w = 0, h = 0] = mainDoc.layout.bounds[i] ?? [];
+      const outside =
+        x + w < vp.pageX || x > vp.pageX + vp.clientWidth || y + h < vp.pageY || y > vp.pageY + vp.clientHeight;
+      const backendId = backendIds[nodeIdx];
+      if (outside && backendId !== undefined) offscreen.add(backendId);
+    });
+    return offscreen;
+  }
+
   async boundingBox(target: string): Promise<BoundingBox | null> {
     try {
       const el = await this.resolveTarget(target);
       const coords = await this.computeElementCoordinates(el);
       return coords.box;
-    } catch {
+    } catch (err) {
+      rethrowFatalPageError(err);
       return null;
     }
   }
 
-  async click(target: string, options?: { clickCount?: number; button?: "left" | "right" | "middle" }): Promise<void> {
-    const el = await this.resolveTarget(target);
-    const coords = await this.scrollAndGetCoordinates(el);
-    await this.dispatchMouseClickOnSession(
-      coords.dispatchSessionId,
-      coords.dispatchPoint.x,
-      coords.dispatchPoint.y,
-      options
+  /**
+   * Clicks once the element is attached, visible, enabled and actually receives the pointer at
+   * its center; retries until `timeoutMs`, then names what is in the way.
+   */
+  async click(target: string, options: ClickOptions = {}): Promise<void> {
+    const deadline = Date.now() + resolveTimeoutMs(options.timeoutMs, DEFAULT_ACTION_TIMEOUT_MS);
+    for (;;) {
+      const el = await this.resolveTarget(target);
+      const coords = await this.scrollAndGetCoordinates(el);
+      const problem = options.force ? null : await this.findClickBlocker(el);
+      if (!problem) {
+        await this.dispatchMouseClickOnSession(
+          coords.dispatchSessionId,
+          coords.dispatchPoint.x,
+          coords.dispatchPoint.y,
+          options
+        );
+        this.focusedSessionId = el.cdpSessionId;
+        this.focusedElement = el;
+        return;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Cannot click ${target}: ${problem}.`);
+      }
+      await this.waitForTimeout(ACTION_RETRY_MS);
+    }
+  }
+
+  /** Null when clickable, else a short reason ("it is covered by <div#overlay>"). */
+  private async findClickBlocker(el: ResolvedElement): Promise<string | null> {
+    const res = await this.sendToSession<{ result?: { value?: string | null } }>(
+      el.cdpSessionId,
+      "Runtime.callFunctionOn",
+      { objectId: el.objectId, returnByValue: true, functionDeclaration: CLICK_BLOCKER_FN }
     );
-    this.focusedSessionId = el.cdpSessionId;
-    this.focusedElement = el;
+    const reason = res.result?.value;
+    return typeof reason === "string" ? reason : null;
   }
 
   async dblclick(target: string): Promise<void> {
@@ -838,7 +1219,7 @@ export class GordianPage {
         const hasValue = typeof this.value === "string" && this.value.length > 0;
         return { isSingleCharInput, hasValue };
       }`
-    }).catch(() => undefined);
+    }).catch(rethrowFatalPageError);
 
     const meta = inspectRes?.result?.value;
     if (meta?.isSingleCharInput && value.length > 0) {
@@ -950,8 +1331,8 @@ export class GordianPage {
   }
 
   async setInputFiles(target: string, files: string | readonly string[]): Promise<void> {
+    const fileList = await resolveExistingFiles(Array.isArray(files) ? files : [files as string]);
     const el = await this.resolveTarget(target);
-    const fileList = Array.isArray(files) ? [...files] : [files];
 
     // AX snapshots for <input type="file"> often point to the inner UA shadow button;
     // unwrap to the owning <input type="file"> element when present.
@@ -996,81 +1377,43 @@ export class GordianPage {
     });
   }
 
+  /**
+   * The desktop app intercepts file choosers in the main process (Electron never emits
+   * Page.fileChooserOpened), so wait for the tab's "file-chooser" approval and answer it.
+   */
   async waitForFileChooser(timeoutMs = 10_000): Promise<FileChooserHandle> {
-    await this.send("Page.setInterceptFileChooserDialog", { enabled: true });
-    const event = await this.cdp.waitForEvent<{ mode?: string; backendNodeId?: number }>(
-      "Page.fileChooserOpened",
-      (_p, sid) => sid === this.sessionId,
-      timeoutMs
-    );
-
-    const handle: FileChooserHandle = {
-      mode: event.params.mode ?? "selectSingle",
-      setFiles: async (files) => {
-        const list = Array.isArray(files) ? [...files] : [files];
-        if (event.params.backendNodeId === undefined) {
-          throw new Error("FileChooser opened without backendNodeId");
-        }
-        await this.send("DOM.setFileInputFiles", {
-          backendNodeId: event.params.backendNodeId,
-          files: list
-        });
-      }
-    };
-    if (event.params.backendNodeId !== undefined) {
-      handle.backendNodeId = event.params.backendNodeId;
+    if (!this.bridge) {
+      throw new Error("waitForFileChooser needs a page opened through a task space.");
     }
-    return handle;
+    return waitForFileChooserApproval(this.bridge, timeoutMs);
   }
 
+  /** Runs `trigger` and resolves with the download it started on this tab. */
   async waitForDownload(
     trigger: () => Promise<void>,
-    options: { timeoutMs?: number; saveAs?: string } = {}
+    options: { timeoutMs?: number; saveAs?: string; approve?: boolean } = {}
   ): Promise<DownloadResult> {
-    const timeoutMs = options.timeoutMs ?? 30_000;
-
-    const beginPromise = this.cdp.waitForEvent<{
-      guid: string;
-      url: string;
-      suggestedFilename: string;
-    }>("Browser.downloadWillBegin", undefined, timeoutMs);
-
-    await trigger();
-    const { params: begin } = await beginPromise;
-
-    const donePromise = this.cdp.waitForEvent<{
-      guid: string;
-      state: string;
-      filePath?: string;
-    }>(
-      "Browser.downloadProgress",
-      (p) => p.guid === begin.guid && (p.state === "completed" || p.state === "canceled"),
-      timeoutMs
-    );
-
-    const { params: progress } = await donePromise;
-    if (progress.state !== "completed") {
-      throw new Error(`Download ${begin.guid} did not complete (state=${progress.state})`);
+    if (!this.bridge) {
+      throw new Error("waitForDownload needs a page opened through a task space.");
     }
-
-    const filePath =
-      progress.filePath ??
-      (this.downloadDir
-        ? path.join(this.downloadDir, begin.suggestedFilename)
-        : begin.suggestedFilename);
-
+    const download = await waitForTabDownload(this.bridge, trigger, {
+      timeoutMs: options.timeoutMs ?? DEFAULT_NAVIGATION_TIMEOUT_MS,
+      ...(options.saveAs !== undefined ? { saveAs: options.saveAs } : {}),
+      ...(options.approve !== undefined ? { approve: options.approve } : {})
+    });
     const result: DownloadResult = {
-      guid: begin.guid,
-      url: begin.url,
-      suggestedFilename: begin.suggestedFilename,
-      filePath,
+      guid: download.id,
+      url: download.url,
+      suggestedFilename: download.fileName,
+      filePath: download.savePath,
       saveAs: async (destPath: string) => {
-        await mkdir(path.dirname(destPath), { recursive: true });
-        await copyFile(filePath, destPath);
+        if (path.resolve(destPath) !== path.resolve(download.savePath)) {
+          await mkdir(path.dirname(destPath), { recursive: true });
+          await copyFile(download.savePath, destPath);
+        }
         return destPath;
       }
     };
-
     if (options.saveAs) {
       await result.saveAs(options.saveAs);
     }
@@ -1078,15 +1421,67 @@ export class GordianPage {
   }
 
   async acceptDialog(promptText?: string): Promise<void> {
-    const params: Record<string, unknown> = { accept: true };
-    if (promptText !== undefined) {
-      params.promptText = promptText;
-    }
-    await this.send("Page.handleJavaScriptDialog", params);
+    await this.resolveDialog(true, promptText);
   }
 
   async dismissDialog(): Promise<void> {
-    await this.send("Page.handleJavaScriptDialog", { accept: false });
+    await this.resolveDialog(false);
+  }
+
+  /**
+   * Answers the dialog over CDP when this session saw it open; otherwise (another process
+   * triggered it, or the desktop app holds it) resolves the tab's pending "dialog" approval.
+   */
+  private async resolveDialog(accept: boolean, promptText?: string): Promise<void> {
+    if (this.pendingDialog || !this.bridge) {
+      const params: Record<string, unknown> = { accept };
+      if (promptText !== undefined) params.promptText = promptText;
+      await this.dispatch(this.dialogSessionId, "Page.handleJavaScriptDialog", params);
+      this.pendingDialog = undefined;
+      this.dialogSessionId = undefined;
+      return;
+    }
+    const [approval] = await listTabApprovals(this.bridge, "dialog");
+    if (!approval) {
+      throw new Error(`No dialog is open on page ${this.label}.`);
+    }
+    await resolveApproval(this.bridge, approval.id, {
+      decision: accept ? "allow" : "deny",
+      ...(promptText !== undefined ? { promptText } : {})
+    });
+  }
+
+  /** Resolves with the next (or already open) JS dialog on this page. */
+  async waitForDialog(timeoutMs = 15_000): Promise<DialogInfo> {
+    if (this.pendingDialog) {
+      return this.pendingDialog;
+    }
+    const abort = new AbortController();
+    const viaCdp = this.cdp
+      .waitForEvent("Page.javascriptDialogOpening", (_p, sid) => this.isOwnSession(sid), timeoutMs, {
+        signal: abort.signal
+      })
+      .then(() => this.pendingDialog);
+    const racers: Array<Promise<DialogInfo | undefined>> = [viaCdp];
+    if (this.bridge) {
+      racers.push(
+        waitForTabApproval(this.bridge, "dialog", timeoutMs, abort.signal).then((a) =>
+          a ? dialogFromApproval(a) : new Promise<undefined>(() => undefined)
+        )
+      );
+    }
+    try {
+      const dialog = await Promise.race(racers);
+      if (!dialog) throw new Error("Dialog closed before it could be read.");
+      return dialog;
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith("Timed out")) {
+        throw new Error(`No dialog opened within ${timeoutMs}ms.`);
+      }
+      throw err;
+    } finally {
+      abort.abort();
+    }
   }
 
   async screenshot(options: ScreenshotOptions = {}): Promise<Buffer> {
@@ -1110,25 +1505,44 @@ export class GordianPage {
    */
   async evaluate<TResult = unknown, TArg = unknown>(
     fnOrExpression: ((arg: TArg) => TResult | Promise<TResult>) | string,
-    arg?: TArg
+    arg?: TArg,
+    options: { timeoutMs?: number } = {}
   ): Promise<TResult> {
     const expression =
       typeof fnOrExpression === "string"
         ? fnOrExpression
         : `(${fnOrExpression.toString()})(${arg === undefined ? "" : JSON.stringify(arg)})`;
 
-    const res = await this.send<{
+    const params: Record<string, unknown> = { expression, returnByValue: true, awaitPromise: true };
+    let sendOptions: CdpSendOptions = {};
+    if (options.timeoutMs !== undefined) {
+      // `timeout` stops a runaway synchronous script in the renderer; the client budget also
+      // covers a promise that never settles.
+      params.timeout = options.timeoutMs;
+      sendOptions = { timeoutMs: options.timeoutMs + EVALUATE_TIMEOUT_SLACK_MS };
+    }
+    let res: {
       result?: { value?: TResult; description?: string };
       exceptionDetails?: { text?: string; exception?: { description?: string } };
-    }>("Runtime.evaluate", {
-      expression,
-      returnByValue: true,
-      awaitPromise: true
-    });
+    };
+    const startedAt = Date.now();
+    try {
+      res = await this.send("Runtime.evaluate", params, sendOptions);
+    } catch (err) {
+      // Chromium answers a script stopped by `timeout` with a bare "Internal error".
+      const overBudget = options.timeoutMs !== undefined && Date.now() - startedAt >= options.timeoutMs;
+      if (overBudget && err instanceof Error && /CDP timeout|Internal error/.test(err.message)) {
+        throw new Error(`Timed out (${options.timeoutMs}ms) evaluating script`);
+      }
+      throw err;
+    }
 
     if (res.exceptionDetails) {
       const detail =
         res.exceptionDetails.exception?.description ?? res.exceptionDetails.text ?? "Evaluation error";
+      if (options.timeoutMs !== undefined && /Execution was terminated/i.test(detail)) {
+        throw new Error(`Timed out (${options.timeoutMs}ms) evaluating script`);
+      }
       throw new Error(`Page.evaluate failed: ${detail}`);
     }
 
@@ -1150,7 +1564,18 @@ export class GordianPage {
         resp.headers.forEach((v, k) => {
           headers[k] = v;
         });
-        const body = await resp.text();
+        let body = "";
+        if (fetchOpts.saveAs !== undefined) {
+          // Binary-safe transfer: text decoding would corrupt images, archives and PDFs.
+          const bytes = new Uint8Array(await resp.arrayBuffer());
+          const CHUNK = 0x8000;
+          for (let i = 0; i < bytes.length; i += CHUNK) {
+            body += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+          }
+          body = btoa(body);
+        } else {
+          body = await resp.text();
+        }
         return {
           ok: resp.ok,
           status: resp.status,
@@ -1164,14 +1589,22 @@ export class GordianPage {
     );
 
     if (options.saveAs) {
+      const bytes = Buffer.from(res.body, "base64");
       await mkdir(path.dirname(options.saveAs), { recursive: true });
-      await writeFile(options.saveAs, res.body, "utf8");
+      await writeFile(options.saveAs, bytes);
+      res.body = bytes.toString("utf8");
     }
     return res;
   }
 
+  /** Closes the tab through the app when possible so its tab strip and task space stay in sync. */
   async close(): Promise<void> {
-    await this.cdp.send("Target.closeTarget", { targetId: this.targetId });
+    if (this.bridge) {
+      await this.bridge.daemon.controlRequest("DELETE", `/v1/tabs/${encodeURIComponent(this.bridge.tabId)}`);
+    } else {
+      await this.cdp.send("Target.closeTarget", { targetId: this.targetId });
+    }
+    this.closed = true;
   }
 
   getLastSnapshot(): AccessibilitySnapshot | undefined {
@@ -1225,15 +1658,18 @@ export class GordianPage {
     if (!url.startsWith("http://") && !url.startsWith("https://")) {
       return;
     }
+    // Desktop task spaces are Electron partitions ("persist:x"), not CDP browser contexts; their
+    // permission prompts are answered by the app's approvals instead of Browser.setPermission.
+    if (/^(persist:|gordian-isolated-)/.test(this.browserContextId)) {
+      return;
+    }
+    const origin = new URL(url).origin;
+    const effectiveContextId =
+      this.browserContextId && this.browserContextId !== "default" ? this.browserContextId : undefined;
     try {
-      const origin = new URL(url).origin;
-      const effectiveContextId =
-        this.browserContextId && this.browserContextId !== "default"
-          ? this.browserContextId
-          : undefined;
       await this.permissionEngine.applyToOrigin(this.cdp, origin, effectiveContextId);
-    } catch {
-      // Invalid or non-origin URLs skip origin permission application cleanly.
+    } catch (err) {
+      warn(`Could not apply permission defaults for ${origin}`, err);
     }
   }
 
@@ -1361,13 +1797,13 @@ export class GordianPage {
           objectId: el.objectId,
           returnByValue: true,
           functionDeclaration: pasteFn
-        }).catch(() => undefined)
+        }).catch(rethrowFatalPageError)
       : await this.sendToSession<{
           result?: { value?: { handled?: boolean; isSingleCharInput?: boolean } };
         }>(sessionId, "Runtime.evaluate", {
           returnByValue: true,
           expression: `(${pasteFn})()`
-        }).catch(() => undefined);
+        }).catch(rethrowFatalPageError);
 
     const status = pasteCheck?.result?.value;
     if (status?.handled) {
@@ -1456,7 +1892,7 @@ export class GordianPage {
           this.focus({ preventScroll: true });
         }
       }`
-    }).catch(() => undefined);
+    }).catch(rethrowFatalPageError);
     this.focusedSessionId = el.cdpSessionId;
     this.focusedElement = el;
   }
@@ -1488,59 +1924,85 @@ export class GordianPage {
       return out;
     }
 
-    const checkedSessions = new Set<string>();
-    const lookupInSessions = async (sessions: readonly string[]): Promise<ResolvedElement | undefined> => {
-      for (const sid of sessions) {
-        if (checkedSessions.has(sid)) {
-          continue;
-        }
-        checkedSessions.add(sid);
-        const evalRes = await this.sendToSession<{
-          result?: { objectId?: string };
-          exceptionDetails?: { text?: string };
-        }>(sid, "Runtime.evaluate", {
-          expression: buildSelectorLookupExpression(target),
-          returnByValue: false
-        });
+    const expression = buildSelectorLookupExpression(target);
+    // 1) main document, 2) cross-process iframe documents, 3) same-process child frames, which
+    // share a session with their parent but need their own execution context.
+    const main = await this.lookupSelectorIn(target, expression, this.currentSessionId);
+    if (main) return main;
+    await this.refreshFrameMap();
+    for (const { sessionId } of [...this.oopifSessions.values()]) {
+      const found = await this.lookupSelectorIn(target, expression, sessionId);
+      if (found) return found;
+    }
+    for (const frame of [...this.frameMap.values()]) {
+      if (frame.frameId === frame.sessionRootFrameId) continue;
+      const contextId = await this.frameContextId(frame);
+      if (contextId === undefined) continue;
+      const found = await this.lookupSelectorIn(target, expression, frame.cdpSessionId, contextId);
+      if (found) return { ...found, frameId: frame.frameId };
+    }
+    throw new Error(`No element matched selector: ${target}`);
+  }
 
-        const objectId = evalRes.result?.objectId;
-        if (!objectId) {
-          continue;
-        }
+  /** Isolated world in a same-process child frame (invisible to page scripts), cached per frame. */
+  private async frameContextId(frame: FrameSessionEntry): Promise<number | undefined> {
+    const cached = this.frameContexts.get(frame.frameId);
+    if (cached !== undefined) return cached;
+    try {
+      const { executionContextId } = await this.sendToSession<{ executionContextId: number }>(
+        frame.cdpSessionId,
+        "Page.createIsolatedWorld",
+        { frameId: frame.frameId, worldName: ISOLATED_WORLD_NAME }
+      );
+      this.frameContexts.set(frame.frameId, executionContextId);
+      return executionContextId;
+    } catch (err) {
+      if (err instanceof DialogOpenError || err instanceof PageCrashedError || err instanceof PageClosedError) throw err;
+      // The frame navigated away or was removed between listing and querying it.
+      return undefined;
+    }
+  }
 
-        const described = await this.sendToSession<{
-          node: { backendNodeId: number; frameId?: string };
-        }>(sid, "DOM.describeNode", { objectId });
-        const out: ResolvedElement = {
-          backendDOMNodeId: described.node.backendNodeId,
-          objectId,
-          cdpSessionId: sid
-        };
-        if (described.node.frameId !== undefined) {
-          out.frameId = described.node.frameId;
-        }
-        return out;
+  private async lookupSelectorIn(
+    target: string,
+    expression: string,
+    sessionId: string,
+    contextId?: number
+  ): Promise<ResolvedElement | undefined> {
+    let evalRes: { result?: { objectId?: string }; exceptionDetails?: { exception?: { className?: string; description?: string }; text?: string } };
+    try {
+      evalRes = await this.sendToSession(sessionId, "Runtime.evaluate", {
+        expression,
+        returnByValue: false,
+        ...(contextId !== undefined ? { contextId } : {})
+      });
+    } catch (err) {
+      if (sessionId === this.currentSessionId || err instanceof DialogOpenError || err instanceof PageCrashedError) throw err;
+      // A detached iframe session or a destroyed frame context simply has no match.
+      this.forgetOopifSession(sessionId);
+      if (contextId !== undefined) {
+        for (const [frameId, ctx] of this.frameContexts) if (ctx === contextId) this.frameContexts.delete(frameId);
       }
       return undefined;
-    };
-
-    const initialSessions = [
-      this.sessionId,
-      ...[...this.oopifSessions.values()].map((entry) => entry.sessionId)
-    ];
-    const firstMatch = await lookupInSessions(initialSessions);
-    if (firstMatch) {
-      return firstMatch;
     }
-
-    await this.refreshFrameMap().catch(() => undefined);
-    const refreshedSessions = [...this.oopifSessions.values()].map((entry) => entry.sessionId);
-    const secondMatch = await lookupInSessions(refreshedSessions);
-    if (secondMatch) {
-      return secondMatch;
+    const exception = evalRes.exceptionDetails;
+    if (exception) {
+      const detail = exception.exception?.description ?? exception.text ?? "lookup failed";
+      if (exception.exception?.className === "SyntaxError" || /SyntaxError|not a valid selector/.test(detail)) {
+        throw new SelectorSyntaxError(target, detail.split("\n")[0] ?? detail);
+      }
+      throw new Error(`Selector lookup for "${target}" failed: ${detail}`);
     }
-
-    throw new Error(`No element matched selector: ${target}`);
+    const objectId = evalRes.result?.objectId;
+    if (!objectId) return undefined;
+    const described = await this.sendToSession<{ node: { backendNodeId: number; frameId?: string } }>(
+      sessionId,
+      "DOM.describeNode",
+      { objectId }
+    );
+    const out: ResolvedElement = { backendDOMNodeId: described.node.backendNodeId, objectId, cdpSessionId: sessionId };
+    if (described.node.frameId !== undefined) out.frameId = described.node.frameId;
+    return out;
   }
 
   private async scrollAndGetCenter(el: ResolvedElement): Promise<{ x: number; y: number }> {
@@ -1556,7 +2018,7 @@ export class GordianPage {
       const vp = await this.evaluate<{ width: number; height: number }>(() => ({
         width: window.innerWidth,
         height: window.innerHeight
-      })).catch(() => undefined);
+      })).catch(rethrowFatalPageError);
       if (vp && vp.width > 0 && vp.height > 0) {
         const dx =
           coords.viewportPoint.x < 0 || coords.viewportPoint.x > vp.width
@@ -1578,7 +2040,7 @@ export class GordianPage {
   private async scrollElementAndAncestorsIntoView(el: ResolvedElement): Promise<void> {
     const resolvedFrameId = await this.ensureElementFrameId(el);
     if (resolvedFrameId && (!this.mainFrameId || !this.frameMap.has(resolvedFrameId))) {
-      await this.refreshFrameMap().catch(() => undefined);
+      await this.refreshFrameMap().catch(rethrowFatalPageError);
     }
     const frameId = resolvedFrameId ?? this.getSessionRootFrameId(el.cdpSessionId);
 
@@ -1599,7 +2061,8 @@ export class GordianPage {
               backendNodeId: owner.backendNodeId
             });
           }
-        } catch {
+        } catch (err) {
+          rethrowFatalPageError(err);
           // Ignore transient frame owner lookup failures while scrolling ancestors.
         }
       }
@@ -1609,7 +2072,8 @@ export class GordianPage {
       await this.sendToSession(el.cdpSessionId, "DOM.scrollIntoViewIfNeeded", {
         backendNodeId: el.backendDOMNodeId
       });
-    } catch {
+    } catch (err) {
+      rethrowFatalPageError(err);
       // Fallback to JS scrollIntoView if layout box is not immediately resolvable.
     }
 
@@ -1621,13 +2085,13 @@ export class GordianPage {
           this.scrollIntoView({ block: "center", inline: "center" });
         }
       }`
-    }).catch(() => undefined);
+    }).catch(rethrowFatalPageError);
   }
 
   private async computeElementCoordinates(el: ResolvedElement): Promise<ElementCoordinates> {
     const elFrameId = await this.ensureElementFrameId(el);
     if (elFrameId && (!this.mainFrameId || !this.frameMap.has(elFrameId))) {
-      await this.refreshFrameMap().catch(() => undefined);
+      await this.refreshFrameMap().catch(rethrowFatalPageError);
     }
 
     let localBox: BoundingBox | undefined;
@@ -1643,7 +2107,8 @@ export class GordianPage {
       if (localBox) {
         fromContentQuads = true;
       }
-    } catch {
+    } catch (err) {
+      rethrowFatalPageError(err);
       // Fallback to getBoundingClientRect when DOM.getContentQuads is unavailable.
     }
 
@@ -1754,7 +2219,8 @@ export class GordianPage {
         if (content && content.length >= 2) {
           return { x: content[0]!, y: content[1]!, relativeToSessionRoot: true };
         }
-      } catch {
+      } catch (err) {
+        rethrowFatalPageError(err);
         // Fallback to getBoundingClientRect + border/padding if getBoxModel is unavailable.
       }
 
@@ -1783,7 +2249,8 @@ export class GordianPage {
       });
       const val = rectRes.result?.value;
       return val ? { x: val.x, y: val.y, relativeToSessionRoot: false } : undefined;
-    } catch {
+    } catch (err) {
+      rethrowFatalPageError(err);
       return undefined;
     }
   }
@@ -1825,7 +2292,8 @@ export class GordianPage {
       if (described.node?.frameId) {
         el.frameId = described.node.frameId;
       }
-    } catch {
+    } catch (err) {
+      rethrowFatalPageError(err);
       // Ignore describeNode failure if element is already resolved without frame metadata.
     }
     return el.frameId;
@@ -1839,7 +2307,7 @@ export class GordianPage {
     if (existing) {
       return existing.cdpSessionId;
     }
-    await this.refreshFrameMap().catch(() => undefined);
+    await this.refreshFrameMap().catch(rethrowFatalPageError);
     return this.frameMap.get(frameId)?.cdpSessionId ?? this.sessionId;
   }
 
@@ -1858,7 +2326,8 @@ export class GordianPage {
     try {
       const res = await this.cdp.send<{ targetInfos?: TargetInfoEntry[] }>("Target.getTargets");
       targets = res.targetInfos ?? [];
-    } catch {
+    } catch (err) {
+      rethrowFatalPageError(err);
       return;
     }
 
@@ -1891,7 +2360,8 @@ export class GordianPage {
             "Page.getFrameTree"
           );
           this.registerFrameTree(subTree.frameTree, sessionId, target.targetId, true, target.parentFrameId);
-        } catch {
+        } catch (err) {
+          rethrowFatalPageError(err);
           // Keep root OOPIF entry even if child Page.getFrameTree fails.
         }
       }
@@ -1936,7 +2406,8 @@ export class GordianPage {
       await this.sendToSession(attached.sessionId, "Accessibility.enable");
       this.oopifSessions.set(targetId, { targetId, sessionId: attached.sessionId });
       return attached.sessionId;
-    } catch {
+    } catch (err) {
+      rethrowFatalPageError(err);
       return undefined;
     }
   }
@@ -1960,7 +2431,8 @@ export class GordianPage {
             return matched;
           }
         }
-      } catch {
+      } catch (err) {
+        rethrowFatalPageError(err);
         // Fallback to first available Iframe node when owner lookup fails.
       }
     }
@@ -1978,7 +2450,8 @@ export class GordianPage {
         backendNodeId: backendDOMNodeId
       });
       return described.node.contentDocument?.frameId ?? described.node.frameId;
-    } catch {
+    } catch (err) {
+      rethrowFatalPageError(err);
       return undefined;
     }
   }
@@ -2098,7 +2571,7 @@ function buildSelectorLookupExpression(rawTarget: string): string {
     }
     function queryAllDeep(root, sel) {
       const out = [];
-      try { out.push(...root.querySelectorAll(sel)); } catch (_) {}
+      out.push(...root.querySelectorAll(sel));
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
       let node;
       while ((node = walker.nextNode())) {
@@ -2201,4 +2674,48 @@ function buildSelectorLookupExpression(rawTarget: string): string {
     ${pickHelper}
     return pickMatch(queryAllDeep(document, ${JSON.stringify(cssSelector)}), ${pickIndex});
   })()`;
+}
+
+/**
+ * Runs on the element: why a real pointer click at its center would not reach it, or null.
+ * Hit-testing walks composed ancestors so clicks on text/icons inside the element still count.
+ */
+const CLICK_BLOCKER_FN = `function() {
+  if (!this.isConnected) return "it is no longer attached to the page";
+  const style = window.getComputedStyle(this);
+  const r = this.getBoundingClientRect();
+  if (style.display === "none" || style.visibility === "hidden" || (r.width === 0 && r.height === 0)) {
+    return "it is not visible";
+  }
+  if ((this.matches && this.matches(":disabled")) || this.getAttribute("aria-disabled") === "true") {
+    return "it is disabled";
+  }
+  const x = r.left + r.width / 2;
+  const y = r.top + r.height / 2;
+  let hit = this.ownerDocument.elementFromPoint(x, y);
+  while (hit && hit.shadowRoot) {
+    const inner = hit.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === hit) break;
+    hit = inner;
+  }
+  if (!hit) return "it is outside the visible area";
+  for (let n = hit; n; n = n.parentNode || n.host) {
+    if (n === this) return null;
+  }
+  const id = hit.id ? "#" + hit.id : "";
+  const cls = typeof hit.className === "string" && hit.className.trim()
+    ? "." + hit.className.trim().split(/\\s+/).join(".")
+    : "";
+  return "it is covered by <" + hit.tagName.toLowerCase() + id + cls + ">";
+}`;
+
+/**
+ * Best-effort CDP steps (frame offsets, iframe owners, scroll hints) may fail transiently and
+ * fall back, but a dialog, crash or closed tab must never be hidden behind that fallback.
+ */
+function rethrowFatalPageError(err: unknown): undefined {
+  if (err instanceof DialogOpenError || err instanceof PageCrashedError || err instanceof PageClosedError) {
+    throw err;
+  }
+  return undefined;
 }

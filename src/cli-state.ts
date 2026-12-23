@@ -1,17 +1,21 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 import type { WebSocketCdpClient } from "./cdp/client.js";
-import { injectCookiesViaCdp } from "./context/cookie-import.js";
-import type { SeedCookie } from "./context/isolation.js";
-import type { GordianDaemon } from "./daemon/daemon.js";
+import { ControlApiError, type GordianDaemon } from "./daemon/daemon.js";
 import type { TabInfo, TaskSpaceInfo } from "./electron/types.js";
 import { PermissionPolicyEngine } from "./permissions/policy.js";
-import { GordianPage, type PersistedRefEntry } from "./runtime/page.js";
-import { GordianRuntime, type CreateTaskOptions, type TaskSession } from "./runtime/gordian.js";
+import { DialogOpenError, GordianPage, type PersistedRefEntry } from "./runtime/page.js";
+import {
+  dialogFromApproval,
+  listTabApprovals,
+  resolveApproval,
+  type PageControlBridge
+} from "./runtime/page-bridge.js";
+import { warn } from "./runtime/timeouts.js";
+
+const HTTP_NOT_FOUND = 404;
 
 export interface CliTabEntry {
   tabId: string;
@@ -33,79 +37,6 @@ export interface CliTaskBucket {
 export interface CliStoreState {
   activeTask: string;
   tasks: Record<string, CliTaskBucket>;
-}
-
-export interface ParsedCliArgs {
-  positionals: string[];
-  flags: Map<string, string[]>;
-  booleans: Set<string>;
-}
-
-const VALUE_FLAGS = new Set([
-  "--state-dir",
-  "--profile",
-  "--extension",
-  "--from",
-  "--name",
-  "--source-dir",
-  "--safe-storage-password-env",
-  "--task",
-  "--scope",
-  "--root",
-  "--port",
-  "--host",
-  "--ttl",
-  "-e",
-  "--eval"
-]);
-
-export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
-  const positionals: string[] = [];
-  const flags = new Map<string, string[]>();
-  const booleans = new Set<string>();
-
-  for (let i = 0; i < argv.length; i += 1) {
-    const token = argv[i]!;
-    if (token === "--") {
-      positionals.push(...argv.slice(i + 1));
-      break;
-    }
-    if (token.startsWith("-")) {
-      const eqIdx = token.indexOf("=");
-      if (eqIdx !== -1) {
-        const key = token.slice(0, eqIdx);
-        const val = token.slice(eqIdx + 1);
-        const arr = flags.get(key) ?? [];
-        arr.push(val);
-        flags.set(key, arr);
-        continue;
-      }
-      if (VALUE_FLAGS.has(token) && i + 1 < argv.length) {
-        const arr = flags.get(token) ?? [];
-        arr.push(argv[++i]!);
-        flags.set(token, arr);
-        continue;
-      }
-      booleans.add(token);
-      continue;
-    }
-    positionals.push(token);
-  }
-
-  return { positionals, flags, booleans };
-}
-
-export function getCliFlag(parsed: ParsedCliArgs, name: string): string | undefined {
-  const vals = parsed.flags.get(name);
-  return vals && vals.length > 0 ? vals[vals.length - 1] : undefined;
-}
-
-export function getCliFlags(parsed: ParsedCliArgs, name: string): string[] {
-  return parsed.flags.get(name) ?? [];
-}
-
-export function hasCliFlag(parsed: ParsedCliArgs, name: string): boolean {
-  return parsed.booleans.has(name) || parsed.flags.has(name);
 }
 
 function storeFilePath(stateDir: string): string {
@@ -148,8 +79,9 @@ export async function loadCliStore(stateDir: string): Promise<CliStoreState> {
       if (parsed && typeof parsed.tasks === "object") {
         return parsed;
       }
-    } catch {
-      // Recreate cleanly on corrupt store.
+    } catch (err) {
+      // The store is only a cache of live browser state; start fresh rather than fail every command.
+      warn(`Ignoring unreadable ${file}`, err);
     }
   }
   return { activeTask: "default", tasks: {} };
@@ -162,38 +94,6 @@ export async function saveCliStore(stateDir: string, store: CliStoreState): Prom
 
 export async function clearCliStore(stateDir: string): Promise<void> {
   await rm(storeFilePath(stateDir), { force: true });
-}
-
-export async function seedDefaultProfileCookiesIfNeeded(
-  userDataDir: string,
-  cdp: WebSocketCdpClient
-): Promise<number> {
-  const cookieFile = path.join(userDataDir, "gordian-cookies.json");
-  if (!existsSync(cookieFile)) {
-    return 0;
-  }
-  const raw = await readFile(cookieFile, "utf8");
-  const digest = createHash("sha256").update(raw).digest("hex");
-  const markerPath = path.join(userDataDir, ".gordian-cookies-seeded.json");
-  if (existsSync(markerPath)) {
-    try {
-      const marker = JSON.parse(await readFile(markerPath, "utf8")) as { digest?: string };
-      if (marker.digest === digest) {
-        return 0;
-      }
-    } catch {
-      // Re-seed if marker is malformed.
-    }
-  }
-  const cookies = JSON.parse(raw) as SeedCookie[];
-  const injected = await injectCookiesViaCdp(cdp, cookies);
-  const info = await stat(cookieFile).catch(() => undefined);
-  await writeFile(
-    markerPath,
-    JSON.stringify({ digest, mtimeMs: info?.mtimeMs ?? Date.now(), count: injected }, null, 2),
-    "utf8"
-  );
-  return injected;
 }
 
 export async function ensureCliTaskSpace(options: {
@@ -210,10 +110,91 @@ export async function ensureCliTaskSpace(options: {
       name: options.taskName,
       ...(options.profileId !== undefined ? { profileId: options.profileId } : {}),
       isolated: options.isolated ?? false,
-      activate: options.activate ?? true,
+      activate: options.activate ?? false,
       initialUrl: "about:blank"
     }
   );
+}
+
+function bucketFromLive(taskSpace: TaskSpaceInfo, tabs: readonly TabInfo[]): CliTaskBucket | undefined {
+  const active = tabs.find((t) => t.tabId === taskSpace.activeTabId) ?? tabs[0];
+  if (!active) {
+    return undefined;
+  }
+  return {
+    spaceId: taskSpace.spaceId,
+    profileId: taskSpace.profileId,
+    browserContextId: taskSpace.partition,
+    activeTargetId: active.targetId,
+    activeTabId: active.tabId,
+    tabs: tabs.map((t) => ({ tabId: t.tabId, targetId: t.targetId, label: t.label, url: t.url }))
+  };
+}
+
+/** Tab the CLI's page commands act on for `taskName` (cached, else live), if any. */
+export async function resolveCliTabId(daemon: GordianDaemon, taskName: string): Promise<string | undefined> {
+  const store = await loadCliStore(daemon.stateDir);
+  return store.tasks[taskName]?.activeTabId ?? (await loadLiveBucket(daemon, taskName))?.activeTabId;
+}
+
+/** The CLI store is a cache; the browser's own task spaces are the source of truth. */
+async function loadLiveBucket(daemon: GordianDaemon, taskName: string): Promise<CliTaskBucket | undefined> {
+  try {
+    const live = await daemon.controlRequest<{ taskSpace: TaskSpaceInfo; tabs: TabInfo[] }>(
+      "GET",
+      `/v1/taskspaces/${encodeURIComponent(taskName)}`
+    );
+    return bucketFromLive(live.taskSpace, live.tabs);
+  } catch (err) {
+    if (err instanceof ControlApiError && err.status === HTTP_NOT_FOUND) {
+      return undefined;
+    }
+    throw err;
+  }
+}
+
+const TARGET_GONE = /no target|not found|closed|crashed/i;
+
+async function attachBucketPage(
+  daemon: GordianDaemon,
+  cdp: WebSocketCdpClient,
+  bucket: CliTaskBucket,
+  taskName: string
+): Promise<GordianPage | undefined> {
+  if (!bucket.activeTargetId) {
+    return undefined;
+  }
+  const bridge: PageControlBridge | undefined = bucket.activeTabId
+    ? { tabId: bucket.activeTabId, daemon }
+    : undefined;
+  // A dialog opened by an earlier command blocks the renderer; report it instead of stalling.
+  const [dialog] = bridge ? await listTabApprovals(bridge, "dialog") : [];
+  if (dialog) {
+    throw new DialogOpenError(dialogFromApproval(dialog));
+  }
+  let sessionId: string;
+  try {
+    ({ sessionId } = await cdp.send<{ sessionId: string }>("Target.attachToTarget", {
+      targetId: bucket.activeTargetId,
+      flatten: true
+    }));
+  } catch (err) {
+    if (err instanceof Error && TARGET_GONE.test(err.message)) {
+      return undefined; // The tab was closed since the last command; caller re-syncs.
+    }
+    throw err;
+  }
+  const page = new GordianPage({
+    cdp,
+    sessionId,
+    targetId: bucket.activeTargetId,
+    browserContextId: bucket.browserContextId,
+    label: taskName,
+    permissionEngine: new PermissionPolicyEngine(),
+    ...(bridge ? { bridge } : {})
+  });
+  await page.init();
+  return page;
 }
 
 export async function attachCliPage(options: {
@@ -227,82 +208,47 @@ export async function attachCliPage(options: {
 }): Promise<{ page: GordianPage; taskName: string; store: CliStoreState; tabId: string }> {
   const store = await loadCliStore(options.daemon.stateDir);
   const taskName = options.taskName ?? store.activeTask ?? "default";
-  let bucket = store.tasks[taskName];
+  const cached = store.tasks[taskName];
 
-  if (bucket?.activeTargetId) {
-    try {
-      const attached = await options.cdp.send<{ sessionId: string }>("Target.attachToTarget", {
-        targetId: bucket.activeTargetId,
-        flatten: true
-      });
-      const page = new GordianPage({
-        cdp: options.cdp,
-        sessionId: attached.sessionId,
-        targetId: bucket.activeTargetId,
-        browserContextId: bucket.browserContextId,
-        label: taskName,
-        permissionEngine: new PermissionPolicyEngine()
-      });
-      await page.init();
-      if (bucket.lastRefs && bucket.lastRefs.length > 0) {
-        page.restoreSnapshotRefs(bucket.lastRefs);
-      }
-      store.activeTask = taskName;
-      await saveCliStore(options.daemon.stateDir, store);
-      return {
-        page,
-        taskName,
-        store,
-        tabId: bucket.activeTabId ?? bucket.tabs[0]?.tabId ?? ""
-      };
-    } catch {
-      // Target or TaskSpace closed; prune stale entry.
-      bucket.tabs = bucket.tabs.filter((t) => t.targetId !== bucket!.activeTargetId);
-      bucket.activeTargetId = bucket.tabs[0]?.targetId;
-      bucket.activeTabId = bucket.tabs[0]?.tabId;
+  let page = cached ? await attachBucketPage(options.daemon, options.cdp, cached, taskName) : undefined;
+  let bucket = cached;
+  if (!page) {
+    bucket = await loadLiveBucket(options.daemon, taskName);
+    page = bucket ? await attachBucketPage(options.daemon, options.cdp, bucket, taskName) : undefined;
+  }
+  if (page && bucket) {
+    // Refs survive only while the same tab is still active.
+    if (bucket === cached && bucket.lastRefs && bucket.lastRefs.length > 0) {
+      page.restoreSnapshotRefs(bucket.lastRefs);
     }
+    store.tasks[taskName] = bucket;
+    store.activeTask = taskName;
+    await saveCliStore(options.daemon.stateDir, store);
+    return { page, taskName, store, tabId: bucket.activeTabId ?? bucket.tabs[0]?.tabId ?? "" };
   }
 
   if (!options.createIfMissing) {
-    throw new Error(`No active CLI page for task "${taskName}". Run \`gordian open <url>\` first.`);
+    delete store.tasks[taskName];
+    await saveCliStore(options.daemon.stateDir, store);
+    throw new Error(`No open page for task "${taskName}". Run \`gordian open <url> --task ${taskName}\` first.`);
   }
 
-  const created = await ensureCliTaskSpace({
+  const { taskSpace, tab } = await ensureCliTaskSpace({
     daemon: options.daemon,
     taskName,
     ...(options.profileId !== undefined ? { profileId: options.profileId } : {}),
     isolated: options.isolated ?? false,
-    activate: options.activate ?? true
+    activate: options.activate ?? false
   });
-
-  const { taskSpace, tab } = created;
-  const attached = await options.cdp.send<{ sessionId: string }>("Target.attachToTarget", {
-    targetId: tab.targetId,
-    flatten: true
-  });
-
-  bucket = {
-    spaceId: taskSpace.spaceId,
-    profileId: taskSpace.profileId,
-    browserContextId: taskSpace.partition,
-    activeTargetId: tab.targetId,
-    activeTabId: tab.tabId,
-    tabs: [{ tabId: tab.tabId, targetId: tab.targetId, label: tab.label, url: tab.url }]
-  };
+  bucket = bucketFromLive(taskSpace, [tab])!;
   store.tasks[taskName] = bucket;
   store.activeTask = taskName;
   await saveCliStore(options.daemon.stateDir, store);
-
-  const page = new GordianPage({
-    cdp: options.cdp,
-    sessionId: attached.sessionId,
-    targetId: tab.targetId,
-    browserContextId: taskSpace.partition,
-    label: taskName,
-    permissionEngine: new PermissionPolicyEngine()
-  });
-  await page.init();
-  return { page, taskName, store, tabId: tab.tabId };
+  const created = await attachBucketPage(options.daemon, options.cdp, bucket, taskName);
+  if (!created) {
+    throw new Error(`The new page for task "${taskName}" closed before it could be used.`);
+  }
+  return { page: created, taskName, store, tabId: tab.tabId };
 }
 
 export async function runCliHandoff(options: {
@@ -336,64 +282,25 @@ export async function runCliHandoff(options: {
   return 0;
 }
 
-export async function runCliNodeScript(options: {
-  daemon: GordianDaemon;
-  code?: string;
-  scriptPath?: string;
-}): Promise<number> {
-  const runtime = new GordianRuntime({
-    daemon: options.daemon,
-    enableTakeoverServer: false
-  });
-  await runtime.start();
-
-  const createdTasks: TaskSession[] = [];
-
-  const taskSpace = async (nameOrOpts?: string | CreateTaskOptions): Promise<TaskSession> => {
-    const opts: CreateTaskOptions =
-      typeof nameOrOpts === "string"
-        ? { name: nameOrOpts, activate: true }
-        : { activate: true, ...nameOrOpts };
-    const session = await runtime.createTask(opts);
-    createdTasks.push(session);
-    return session;
-  };
-
-  const prevGlobals = {
-    runtime: (globalThis as Record<string, unknown>).runtime,
-    taskSpace: (globalThis as Record<string, unknown>).taskSpace,
-    listTasks: (globalThis as Record<string, unknown>).listTasks
-  };
-
-  Object.assign(globalThis, {
-    runtime,
-    taskSpace,
-    listTasks: () => runtime.listTasks()
-  });
-
-  let tempFile: string | undefined;
-  try {
-    let targetFile = options.scriptPath ? path.resolve(options.scriptPath) : undefined;
-    if (!targetFile) {
-      tempFile = path.join(
-        os.tmpdir(),
-        `gordian-run-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.mjs`
-      );
-      await writeFile(tempFile, options.code ?? "", "utf8");
-      targetFile = tempFile;
-    }
-
-    await import(`${pathToFileURL(targetFile).href}?t=${Date.now()}`);
-    return 0;
-  } finally {
-    Object.assign(globalThis, prevGlobals);
-    if (tempFile) {
-      await rm(tempFile, { force: true }).catch(() => undefined);
-    }
-    for (const t of createdTasks) {
-      await t.finish().catch(() => undefined);
-    }
-    const client = await options.daemon.getClient().catch(() => undefined);
-    await client?.close().catch(() => undefined);
+export async function runCliDialog(
+  daemon: GordianDaemon,
+  taskName: string,
+  accept: boolean,
+  promptText?: string
+): Promise<number> {
+  const tabId = await resolveCliTabId(daemon, taskName);
+  if (!tabId) {
+    throw new Error(`No open page for task "${taskName}".`);
   }
+  const bridge: PageControlBridge = { tabId, daemon };
+  const [approval] = await listTabApprovals(bridge, "dialog");
+  if (!approval) {
+    throw new Error(`No dialog is open on the page of task "${taskName}".`);
+  }
+  await resolveApproval(bridge, approval.id, {
+    decision: accept ? "allow" : "deny",
+    ...(promptText !== undefined ? { promptText } : {})
+  });
+  console.log(`${accept ? "accepted" : "dismissed"} dialog: ${dialogFromApproval(approval).message}`);
+  return 0;
 }

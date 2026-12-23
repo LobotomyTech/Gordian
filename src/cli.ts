@@ -1,16 +1,23 @@
 #!/usr/bin/env node
 import { realpathSync } from "node:fs";
 import path from "node:path";
+import { runAdminCommand, runMcp, runProfileAdmin } from "./cli-admin.js";
+import {
+  CliUsageError,
+  formatUsage,
+  optBool,
+  optString,
+  parseCliInvocation,
+  type CliInvocation
+} from "./cli-args.js";
+import { runCliNodeScript } from "./cli-run.js";
 import {
   attachCliPage,
   clearCliStore,
   ensureCliTaskSpace,
-  getCliFlag,
-  hasCliFlag,
   loadCliStore,
-  parseCliArgs,
+  runCliDialog,
   runCliHandoff,
-  runCliNodeScript,
   saveCliStore
 } from "./cli-state.js";
 import {
@@ -22,35 +29,10 @@ import {
 import { GordianDaemon, getDefaultStateDir } from "./daemon/daemon.js";
 import type { BrowserStateSnapshot, ProfileInfo, TabInfo, TaskSpaceInfo } from "./electron/types.js";
 import { GordianPage } from "./runtime/page.js";
+import { parseTimeoutMs } from "./runtime/timeouts.js";
 
-function printUsage(): void {
-  console.log(`Gordian CLI v0.4 - Built-in Electron/Chromium Desktop Browser & Agent Control
-
-Usage:
-  gordian app|daemon start [--headless] [--profile <id>] [--state-dir <dir>]
-  gordian app|daemon restart [--headless] [--state-dir <dir>]
-  gordian app|daemon status|stop|focus [--state-dir <dir>]
-  gordian profile list | create <name> [--switch] | switch <id> | discover | import ...
-  gordian task list | new <name> [--profile <id>] [--isolated] | focus <name> | takeover <name> | resume <name> | close <name>
-  gordian tab list | new [url] | switch <indexOrTabId> | close [indexOrTabId]
-  gordian open <url> [--task <name>] [--profile <id>] [--isolated]
-  gordian snapshot [--interactive] [--scope <viewport|full_page|subtree>] [--root <@eN>]
-  gordian click|hover <refOrSelector>
-  gordian fill <refOrSelector> <text>
-  gordian type <refOrSelector> <text>
-  gordian select <refOrSelector> <valueOrLabel>
-  gordian upload <refOrSelector> <filePath>...
-  gordian press <key> [refOrSelector]
-  gordian scroll <dx> <dy> [refOrSelector]
-  gordian wait <msOrSelector>
-  gordian back | forward | reload | url | title | text [refOrSelector]
-  gordian screenshot <outPath> [--full-page]
-  gordian eval <expression>
-  gordian dialog <accept|dismiss> [promptText]
-  gordian handoff [--task <name>]
-  gordian run [-e <code> | <script.mjs> | -]
-`);
-}
+/** Exit code for malformed invocations (unknown command/flag, missing argument). */
+export const EXIT_USAGE = 2;
 
 async function readStdinText(): Promise<string> {
   const chunks: Buffer[] = [];
@@ -61,31 +43,76 @@ async function readStdinText(): Promise<string> {
 }
 
 export async function runCli(argv: readonly string[]): Promise<number> {
-  const parsed = parseCliArgs(argv);
-  if (parsed.positionals.length === 0 || hasCliFlag(parsed, "--help") || hasCliFlag(parsed, "-h")) {
-    printUsage();
+  let inv: CliInvocation;
+  let timeoutMs: number | undefined;
+  try {
+    inv = parseCliInvocation(argv);
+    timeoutMs = parseTimeoutOption(inv);
+  } catch (err) {
+    return reportUsageError(err);
+  }
+  if (inv.help || inv.command === "help") {
+    process.stdout.write(formatUsage(inv.command === "help" ? inv.positionals[0] : inv.command));
     return 0;
   }
+  try {
+    return await runCommand(inv, timeoutMs);
+  } catch (err) {
+    if (err instanceof CliUsageError) {
+      return reportUsageError(err);
+    }
+    throw err;
+  }
+}
 
-  const stateDir = getCliFlag(parsed, "--state-dir") ?? getDefaultStateDir();
-  const [cmd, sub, ...rest] = parsed.positionals;
-  const headless = hasCliFlag(parsed, "--headless");
+function parseTimeoutOption(inv: CliInvocation): number | undefined {
+  try {
+    return parseTimeoutMs(optString(inv, "timeout"), "--timeout");
+  } catch (err) {
+    throw new CliUsageError((err as Error).message, inv.command);
+  }
+}
 
-  if (cmd === "daemon" || cmd === "app") {
-    const daemon = new GordianDaemon({
+function reportUsageError(err: unknown): number {
+  if (!(err instanceof CliUsageError)) {
+    throw err;
+  }
+  const hint = err.command ? formatUsage(err.command) : "Run `gordian --help` to list commands.\n";
+  process.stderr.write(`gordian: ${err.message}\n${hint}`);
+  return EXIT_USAGE;
+}
+
+async function runCommand(inv: CliInvocation, timeoutMs: number | undefined): Promise<number> {
+  const stateDir = optString(inv, "state-dir") ?? getDefaultStateDir();
+  const cmd = inv.command;
+  const [sub, ...rest] = inv.positionals;
+  const headless = optBool(inv, "headless");
+  const newDaemon = (): GordianDaemon =>
+    new GordianDaemon({
       stateDir,
       headless,
-      detached: true
+      detached: true,
+      ...(timeoutMs !== undefined ? { requestTimeoutMs: timeoutMs } : {})
     });
+  const usage = (message: string): never => {
+    throw new CliUsageError(message, cmd);
+  };
+
+  if (cmd === "mcp") {
+    return runMcp(inv, stateDir);
+  }
+
+  if (cmd === "app") {
+    const daemon = newDaemon();
 
     if (sub === "start" || sub === "restart") {
       if (sub === "restart") {
-        await daemon.tryAttachExisting();
+        await daemon.tryAttachExisting({ allowUnresponsive: true });
         await daemon.stop();
         await clearCliStore(stateDir);
       }
       const state = await daemon.start();
-      const profileFlag = getCliFlag(parsed, "--profile");
+      const profileFlag = optString(inv, "profile");
       if (profileFlag) {
         await daemon.controlRequest("POST", "/v1/profiles", {
           name: profileFlag,
@@ -106,8 +133,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
           2
         )
       );
-      const client = await daemon.getClient().catch(() => undefined);
-      await client?.close().catch(() => undefined);
+      await daemon.disconnect();
       return 0;
     }
 
@@ -145,7 +171,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     }
 
     if (sub === "stop") {
-      await daemon.tryAttachExisting();
+      await daemon.tryAttachExisting({ allowUnresponsive: true });
       await daemon.stop();
       await clearCliStore(stateDir);
       console.log(JSON.stringify({ status: "stopped" }, null, 2));
@@ -159,13 +185,13 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       console.log(JSON.stringify(result, null, 2));
       return 0;
     }
-    if (sub === "import") {
-      const source = (getCliFlag(parsed, "--from") ?? "chrome") as LocalBrowserSource;
-      const targetProfileId = getCliFlag(parsed, "--name");
-      let sourceDir = getCliFlag(parsed, "--source-dir");
-      const passwordEnv = getCliFlag(parsed, "--safe-storage-password-env");
+    if (sub === "import" && optString(inv, "source") === undefined) {
+      const source = (optString(inv, "from") ?? "chrome") as LocalBrowserSource;
+      const targetProfileId = optString(inv, "name");
+      let sourceDir = optString(inv, "source-dir");
+      const passwordEnv = optString(inv, "safe-storage-password-env");
       if (!targetProfileId) {
-        throw new Error("Missing required flag: --name <id>");
+        usage("profile import needs --source <dir|name> (or the older --name <id> form).");
       }
       if (!sourceDir) {
         const discovered = await discoverLocalBrowserProfiles();
@@ -187,16 +213,20 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       const record = await importLocalBrowserProfile({
         source,
         sourceDir,
-        targetProfileId,
+        targetProfileId: targetProfileId!,
         stateDir,
-        decryptCookies: hasCliFlag(parsed, "--decrypt-cookies"),
+        decryptCookies: optBool(inv, "decrypt-cookies"),
         ...(safeStoragePassword !== undefined ? { safeStoragePassword } : {})
       });
       console.log(JSON.stringify(record, null, 2));
       return 0;
     }
 
-    const daemon = new GordianDaemon({ stateDir, headless, detached: true });
+    const daemon = newDaemon();
+    const adminResult = await runProfileAdmin(inv, daemon);
+    if (adminResult !== undefined) {
+      return adminResult;
+    }
     const existing = await daemon.tryAttachExisting();
 
     if (sub === "list") {
@@ -214,20 +244,20 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     }
 
     if (sub === "create") {
-      const name = rest[0] ?? getCliFlag(parsed, "--name");
-      if (!name) throw new Error("Usage: gordian profile create <name> [--switch]");
+      const name = rest[0] ?? optString(inv, "name");
+      if (!name) return usage("Missing argument for \"profile create\".");
       await daemon.start();
       const res = await daemon.controlRequest<{ profile: ProfileInfo }>("POST", "/v1/profiles", {
         name,
-        switch: hasCliFlag(parsed, "--switch")
+        switch: optBool(inv, "switch")
       });
       console.log(JSON.stringify(res.profile, null, 2));
       return 0;
     }
 
     if (sub === "switch") {
-      const profileId = rest[0] ?? getCliFlag(parsed, "--name");
-      if (!profileId) throw new Error("Usage: gordian profile switch <id>");
+      const profileId = rest[0] ?? optString(inv, "name");
+      if (!profileId) return usage("Missing argument for \"profile switch\".");
       await daemon.start();
       const state = await daemon.controlRequest<BrowserStateSnapshot>(
         "POST",
@@ -246,8 +276,8 @@ export async function runCli(argv: readonly string[]): Promise<number> {
   }
 
   if (cmd === "run") {
-    const daemon = new GordianDaemon({ stateDir, headless, detached: true });
-    const evalCode = getCliFlag(parsed, "-e") ?? getCliFlag(parsed, "--eval");
+    const daemon = newDaemon();
+    const evalCode = optString(inv, "eval");
     if (evalCode !== undefined) {
       return runCliNodeScript({ daemon, code: evalCode });
     }
@@ -258,14 +288,24 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       const stdinCode = await readStdinText();
       return runCliNodeScript({ daemon, code: stdinCode });
     }
-    throw new Error("Usage: gordian run [-e <code> | <script.mjs> | -]");
+    return usage("run needs -e <code>, a script path, or a script on stdin.");
   }
 
-  const daemon = new GordianDaemon({ stateDir, headless, detached: true });
+  const daemon = newDaemon();
+  const adminResult = await runAdminCommand(inv, daemon, timeoutMs);
+  if (adminResult !== undefined) {
+    return adminResult;
+  }
+  const taskName = optString(inv, "task");
+  const profileFlag = optString(inv, "profile");
+  if (cmd === "dialog") {
+    // The dialog blocks the renderer and this new process never saw it open over CDP, so it
+    // is answered through the app's pending approval for the tab.
+    const dialogTask = taskName ?? (await loadCliStore(stateDir)).activeTask;
+    return runCliDialog(daemon, dialogTask, sub === "accept", rest[0]);
+  }
   await daemon.start();
   const cdp = await daemon.getClient();
-  const taskName = getCliFlag(parsed, "--task");
-  const profileFlag = getCliFlag(parsed, "--profile");
 
   try {
     if (cmd === "handoff") {
@@ -287,13 +327,13 @@ export async function runCli(argv: readonly string[]): Promise<number> {
 
       if (sub === "new") {
         const name = rest[0] ?? taskName;
-        if (!name) throw new Error("Usage: gordian task new <name> [--profile <id>] [--isolated]");
+        if (!name) return usage("Usage: gordian task new <name> [--profile <id>] [--isolated]");
         const created = await ensureCliTaskSpace({
           daemon,
           taskName: name,
           ...(profileFlag !== undefined ? { profileId: profileFlag } : {}),
-          isolated: hasCliFlag(parsed, "--isolated"),
-          activate: true
+          isolated: optBool(inv, "isolated"),
+          activate: optBool(inv, "activate")
         });
         const store = await loadCliStore(stateDir);
         store.tasks[name] = {
@@ -319,7 +359,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
 
       if (sub === "focus") {
         const name = rest[0] ?? taskName;
-        if (!name) throw new Error("Usage: gordian task focus <nameOrSpaceId>");
+        if (!name) return usage("Usage: gordian task focus <nameOrSpaceId>");
         const state = await daemon.controlRequest<BrowserStateSnapshot>(
           "POST",
           `/v1/taskspaces/${encodeURIComponent(name)}/activate`
@@ -336,7 +376,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
 
       if (sub === "takeover" || sub === "resume") {
         const name = rest[0] ?? taskName;
-        if (!name) throw new Error(`Usage: gordian task ${sub} <nameOrSpaceId>`);
+        if (!name) return usage(`Usage: gordian task ${sub} <nameOrSpaceId>`);
         const ownership = sub === "takeover" ? "human" : "agent";
         const res = await daemon.controlRequest<{ taskSpace: TaskSpaceInfo }>(
           "POST",
@@ -386,8 +426,8 @@ export async function runCli(argv: readonly string[]): Promise<number> {
             daemon,
             taskName: activeTask,
             ...(profileFlag !== undefined ? { profileId: profileFlag } : {}),
-            isolated: hasCliFlag(parsed, "--isolated"),
-            activate: true
+            isolated: optBool(inv, "isolated"),
+            activate: optBool(inv, "activate")
           });
           bucket = {
             spaceId: created.taskSpace.spaceId,
@@ -411,7 +451,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         const { tab } = await daemon.controlRequest<{ tab: TabInfo }>("POST", "/v1/tabs", {
           spaceId: bucket.spaceId,
           url: "about:blank",
-          activate: true
+          activate: optBool(inv, "activate")
         });
 
         bucket.tabs.push({
@@ -453,7 +493,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
 
       if (sub === "switch") {
         const selector = rest[0];
-        if (!selector || !bucket) throw new Error("Usage: gordian tab switch <indexOrTabId>");
+        if (!selector || !bucket) return usage("Usage: gordian tab switch <indexOrTabId>");
         const idx = /^\d+$/.test(selector) ? Number.parseInt(selector, 10) : -1;
         const found =
           idx >= 0
@@ -502,17 +542,17 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     }
 
     if (cmd === "open") {
-      if (!sub) throw new Error("Usage: gordian open <url>");
+      if (!sub) return usage("Usage: gordian open <url>");
       const { page, store, taskName: resolvedTask } = await attachCliPage({
         daemon,
         cdp,
         ...(taskName !== undefined ? { taskName } : {}),
         ...(profileFlag !== undefined ? { profileId: profileFlag } : {}),
         createIfMissing: true,
-        isolated: hasCliFlag(parsed, "--isolated"),
-        activate: !hasCliFlag(parsed, "--background")
+        isolated: optBool(inv, "isolated"),
+        activate: optBool(inv, "activate")
       });
-      await page.goto(sub);
+      await page.goto(sub, timeoutMs !== undefined ? { timeoutMs } : {});
       const snap = await page.snapshot();
       const bucket = store.tasks[resolvedTask];
       if (bucket) {
@@ -533,15 +573,15 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     });
 
     if (cmd === "snapshot") {
-      const scope = (getCliFlag(parsed, "--scope") ?? "viewport") as
+      const scope = (optString(inv, "scope") ?? "viewport") as
         | "viewport"
         | "full_page"
         | "subtree";
-      const root = getCliFlag(parsed, "--root");
+      const root = optString(inv, "root");
       const snap = await page.snapshot({
         scope,
         ...(root !== undefined ? { root } : {}),
-        includeSemanticText: !hasCliFlag(parsed, "--interactive")
+        includeSemanticText: !optBool(inv, "interactive")
       });
       const bucket = store.tasks[resolvedTask];
       if (bucket) {
@@ -553,7 +593,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     }
 
     if (cmd === "click" || cmd === "hover") {
-      if (!sub) throw new Error(`Usage: gordian ${cmd} <refOrSelector>`);
+      if (!sub) return usage(`Usage: gordian ${cmd} <refOrSelector>`);
       if (isRefLike(sub) && !page.getLastSnapshot()) await page.snapshot();
       if (cmd === "click") await page.click(sub);
       else await page.hover(sub);
@@ -563,7 +603,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
 
     if (cmd === "fill") {
       const value = rest[0];
-      if (!sub || value === undefined) throw new Error("Usage: gordian fill <refOrSelector> <text>");
+      if (!sub || value === undefined) return usage("Usage: gordian fill <refOrSelector> <text>");
       if (isRefLike(sub) && !page.getLastSnapshot()) await page.snapshot();
       await page.fill(sub, value);
       console.log(`filled ${sub}`);
@@ -572,7 +612,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
 
     if (cmd === "type") {
       const value = rest[0];
-      if (!sub || value === undefined) throw new Error("Usage: gordian type <refOrSelector> <text>");
+      if (!sub || value === undefined) return usage("Usage: gordian type <refOrSelector> <text>");
       if (isRefLike(sub) && !page.getLastSnapshot()) await page.snapshot();
       await page.type(sub, value);
       console.log(`typed ${sub}`);
@@ -581,7 +621,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
 
     if (cmd === "select") {
       const val = rest[0];
-      if (!sub || val === undefined) throw new Error("Usage: gordian select <refOrSelector> <valueOrLabel>");
+      if (!sub || val === undefined) return usage("Usage: gordian select <refOrSelector> <valueOrLabel>");
       if (isRefLike(sub) && !page.getLastSnapshot()) await page.snapshot();
       const selected = await page.selectOption(sub, val);
       console.log(JSON.stringify({ selected }, null, 2));
@@ -589,7 +629,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     }
 
     if (cmd === "upload") {
-      if (!sub || rest.length === 0) throw new Error("Usage: gordian upload <refOrSelector> <filePath>...");
+      if (!sub || rest.length === 0) return usage("Usage: gordian upload <refOrSelector> <filePath>...");
       if (isRefLike(sub) && !page.getLastSnapshot()) await page.snapshot();
       const resolvedFiles = rest.map((f) => path.resolve(f));
       await page.setInputFiles(sub, resolvedFiles);
@@ -598,7 +638,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     }
 
     if (cmd === "press") {
-      if (!sub) throw new Error("Usage: gordian press <key> [refOrSelector]");
+      if (!sub) return usage("Usage: gordian press <key> [refOrSelector]");
       if (rest[0] && isRefLike(rest[0]) && !page.getLastSnapshot()) await page.snapshot();
       await page.press(sub, rest[0]);
       console.log(`pressed ${sub}`);
@@ -609,7 +649,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       const dx = Number(sub);
       const dy = Number(rest[0]);
       if (!Number.isFinite(dx) || !Number.isFinite(dy)) {
-        throw new Error("Usage: gordian scroll <dx> <dy> [refOrSelector]");
+        return usage("Usage: gordian scroll <dx> <dy> [refOrSelector]");
       }
       if (rest[1] && isRefLike(rest[1]) && !page.getLastSnapshot()) await page.snapshot();
       await page.scroll(dx, dy, rest[1]);
@@ -618,11 +658,11 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     }
 
     if (cmd === "wait") {
-      if (!sub) throw new Error("Usage: gordian wait <msOrSelector>");
+      if (!sub) return usage("Usage: gordian wait <msOrSelector>");
       if (/^\d+$/.test(sub)) {
         await page.waitForTimeout(Number.parseInt(sub, 10));
       } else {
-        await page.waitForSelector(sub);
+        await page.waitForSelector(sub, timeoutMs);
       }
       console.log(`waited ${sub}`);
       return 0;
@@ -643,7 +683,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     if (cmd === "forward") {
       if (tabId) {
         await daemon.controlRequest("POST", `/v1/tabs/${encodeURIComponent(tabId)}/forward`);
-        await page.waitForLoadState();
+        await page.waitForLoadState("load", timeoutMs);
       }
       const snap = await page.snapshot();
       const bucket = store.tasks[resolvedTask];
@@ -656,7 +696,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     }
 
     if (cmd === "reload") {
-      await page.reload();
+      await page.reload(timeoutMs);
       const snap = await page.snapshot();
       const bucket = store.tasks[resolvedTask];
       if (bucket) {
@@ -683,41 +723,26 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       return 0;
     }
 
-    if (cmd === "dialog") {
-      if (sub === "accept") {
-        await page.acceptDialog(rest[0]);
-        console.log("accepted dialog");
-        return 0;
-      }
-      if (sub === "dismiss") {
-        await page.dismissDialog();
-        console.log("dismissed dialog");
-        return 0;
-      }
-      throw new Error("Usage: gordian dialog <accept|dismiss> [promptText]");
-    }
-
     if (cmd === "screenshot") {
-      if (!sub) throw new Error("Usage: gordian screenshot <outPath>");
+      if (!sub) return usage("Usage: gordian screenshot <outPath>");
       await page.screenshot({
         path: path.resolve(sub),
-        fullPage: hasCliFlag(parsed, "--full-page")
+        fullPage: optBool(inv, "full-page")
       });
       console.log(path.resolve(sub));
       return 0;
     }
 
     if (cmd === "eval") {
-      if (!sub) throw new Error("Usage: gordian eval <expression>");
+      if (!sub) return usage("Usage: gordian eval <expression>");
       const value = await page.evaluate(sub);
       console.log(JSON.stringify(value, null, 2));
       return 0;
     }
 
-    printUsage();
-    return 1;
+    return usage(`"${cmd}" needs a subcommand.`);
   } finally {
-    await cdp.close();
+    await daemon.disconnect();
   }
 }
 
@@ -738,7 +763,7 @@ if (isEntrypoint) {
       process.exitCode = code;
     })
     .catch((err: unknown) => {
-      console.error(err instanceof Error ? err.message : String(err));
+      console.error(`gordian: ${err instanceof Error ? err.message : String(err)}`);
       process.exitCode = 1;
     });
 }

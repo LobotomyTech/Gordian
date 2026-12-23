@@ -37,8 +37,10 @@ export interface SnapshotNode {
 export interface SnapshotBuildOptions {
   /** Include non-interactive semantic text/headings (default: true). */
   includeSemanticText?: boolean;
-  /** Maximum depth to render (default: 32). */
+  /** Maximum nesting of retained nodes (default: 64); ignored/structural nodes do not count. */
   maxDepth?: number;
+  /** DOM nodes laid out entirely outside the viewport; they and their subtrees are omitted. */
+  offscreenBackendIds?: ReadonlySet<number>;
   /** Optional subtree root axNodeId to scope the snapshot. */
   rootAxNodeId?: string;
 }
@@ -92,12 +94,22 @@ const SEMANTIC_TEXT_ROLES = new Set([
 
 const NOISE_ROLES = new Set(["none", "presentation", "InlineTextBox", "LineBreak"]);
 
+const DEFAULT_MAX_DEPTH = 64;
+/** Tristate AX properties report "true"/"false"/"mixed" as strings. */
+const TRISTATE_PROPERTIES = new Set(["checked", "pressed"]);
+
 function extractStates(properties?: RawAxProperty[]): string[] {
   if (!properties || properties.length === 0) {
     return [];
   }
   const states: string[] = [];
   for (const prop of properties) {
+    if (TRISTATE_PROPERTIES.has(prop.name)) {
+      const raw = prop.value?.value;
+      if (raw === true || raw === "true") states.push(prop.name);
+      else if (raw === "mixed") states.push(`${prop.name}=mixed`);
+      continue;
+    }
     if (prop.value?.value === true) {
       if (
         prop.name === "focused" ||
@@ -148,7 +160,8 @@ export class AccessibilitySnapshotBuilder {
     options: SnapshotBuildOptions = {}
   ): AccessibilitySnapshot {
     const includeSemanticText = options.includeSemanticText ?? true;
-    const maxDepth = options.maxDepth ?? 32;
+    const maxDepth = options.maxDepth ?? DEFAULT_MAX_DEPTH;
+    const offscreen = options.offscreenBackendIds;
 
     const byId = new Map<string, RawAxNode>();
     const childIdSet = new Set<string>();
@@ -165,23 +178,11 @@ export class AccessibilitySnapshotBuilder {
     const refMap = new Map<string, SnapshotNode>();
     let refSeq = 0;
 
+    // `depth` counts retained ancestors only, so deep wrapper-heavy markup is not cut off.
     const visit = (node: RawAxNode, depth: number): SnapshotNode[] => {
-      if (depth > maxDepth) {
+      if (offscreen && node.backendDOMNodeId !== undefined && offscreen.has(node.backendDOMNodeId)) {
         return [];
       }
-
-      const childResults: SnapshotNode[] = [];
-      for (const childId of node.childIds ?? []) {
-        const child = byId.get(childId);
-        if (child) {
-          childResults.push(...visit(child, depth + 1));
-        }
-      }
-
-      if (node.ignored) {
-        return childResults;
-      }
-
       const role = node.role?.value ?? "generic";
       const name = (node.name?.value ?? "").trim();
       const rawValue = node.value?.value;
@@ -189,9 +190,21 @@ export class AccessibilitySnapshotBuilder {
         rawValue !== undefined && rawValue !== null && String(rawValue).length > 0
           ? String(rawValue)
           : undefined;
+      const retained = !node.ignored && isRetainedNode(role, name, value, includeSemanticText);
+      if (retained && depth >= maxDepth) {
+        return [];
+      }
 
-      if (!isRetainedNode(role, name, value, includeSemanticText)) {
-        // Hoist meaningful descendants past unlabelled structural containers.
+      const childResults: SnapshotNode[] = [];
+      for (const childId of node.childIds ?? []) {
+        const child = byId.get(childId);
+        if (child) {
+          childResults.push(...visit(child, retained ? depth + 1 : depth));
+        }
+      }
+
+      if (!retained) {
+        // Hoist meaningful descendants past ignored nodes and unlabelled containers.
         return childResults;
       }
 
