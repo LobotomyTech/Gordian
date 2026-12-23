@@ -5,14 +5,17 @@ import {
   BrowserWindow,
   WebContentsView,
   app,
+  nativeTheme,
   session,
-  type Session
+  type Session,
+  type WebContents
 } from "electron";
 import {
   ProfileManager,
   buildCleanChromeUserAgent,
   getProfilePartition
 } from "./profile-manager.js";
+import { ShellOverlay } from "./shell-overlay.js";
 import type {
   BrowserStateSnapshot,
   CreateTabParams,
@@ -23,8 +26,15 @@ import type {
   TaskSpaceInfo
 } from "./types.js";
 
-const TOP_CHROME_HEIGHT = 86;
-const SIDEBAR_WIDTH = 236;
+/** Must match `--tabstrip-height` + `--toolbar-height` in renderer/shell.css. */
+const TAB_STRIP_HEIGHT = 40;
+const TOOLBAR_HEIGHT = 45;
+const TOP_CHROME_HEIGHT = TAB_STRIP_HEIGHT + TOOLBAR_HEIGHT;
+/** Traffic lights sit vertically centred in the tab strip, as in Chrome. */
+const TRAFFIC_LIGHT_POSITION = { x: 14, y: 14 };
+/** Tab strip colours, so the frame never flashes a different shade before the shell paints. */
+const FRAME_COLOR_LIGHT = "#dee1e6";
+const FRAME_COLOR_DARK = "#202124";
 const NEWTAB_SCHEME_URL = "gordian://newtab";
 
 interface InternalTab {
@@ -71,7 +81,7 @@ export function normalizeNavigationUrl(rawInput: string): string {
   if (!trimmed || trimmed === NEWTAB_SCHEME_URL) {
     return NEWTAB_SCHEME_URL;
   }
-  if (/^(https?|file|data|about|chrome|devtools):/i.test(trimmed)) {
+  if (/^(https?|file|data|about|chrome|devtools|gordian):/i.test(trimmed)) {
     return trimmed;
   }
   if (/^localhost(:\d+)?(\/|$)/i.test(trimmed) || /^\d{1,3}(\.\d{1,3}){3}(:\d+)?(\/|$)/.test(trimmed)) {
@@ -87,13 +97,13 @@ export class GordianBrowserEngine {
   readonly profiles: ProfileManager;
   private readonly options: BrowserEngineOptions;
   private window: BrowserWindow | undefined;
+  private overlay: ShellOverlay | undefined;
   private readonly tabs = new Map<string, InternalTab>();
   private readonly taskSpaces = new Map<string, InternalTaskSpace>();
   private readonly profileActiveTab = new Map<string, string>();
   private readonly configuredPartitions = new Set<string>();
   private activeSpaceId: string | null = null;
   private activeTabId: string | null = null;
-  private sidebarOpen = true;
   private spaceSeq = 0;
   private humanTabSeq = 0;
   private controlUrl: string;
@@ -115,6 +125,16 @@ export class GordianBrowserEngine {
     return this.window;
   }
 
+  getOverlay(): ShellOverlay | undefined {
+    return this.overlay;
+  }
+
+  /** Session a tab browses in (profile or isolated task partition). */
+  getTabSession(tabId: string): Session | undefined {
+    const tab = this.tabs.get(tabId);
+    return tab ? session.fromPartition(tab.partition) : undefined;
+  }
+
   async init(): Promise<void> {
     await this.profiles.init();
 
@@ -126,10 +146,10 @@ export class GordianBrowserEngine {
       minHeight: 560,
       show: showWindow,
       title: "Gordian",
-      backgroundColor: "#111214",
+      backgroundColor: currentFrameColor(),
       titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "default",
       ...(process.platform === "darwin"
-        ? { trafficLightPosition: { x: 14, y: 12 } }
+        ? { trafficLightPosition: TRAFFIC_LIGHT_POSITION }
         : {}),
       webPreferences: {
         preload: this.options.preloadPath,
@@ -139,13 +159,23 @@ export class GordianBrowserEngine {
       }
     });
 
+    const window = this.window;
+    this.overlay = new ShellOverlay(window, this.options.rendererDir, this.options.preloadPath);
+    const syncFrameColor = () => {
+      if (!window.isDestroyed()) {
+        window.setBackgroundColor(currentFrameColor());
+      }
+    };
+    nativeTheme.on("updated", syncFrameColor);
     this.window.on("resize", () => this.layoutActiveViews());
     this.window.on("closed", () => {
+      nativeTheme.off("updated", syncFrameColor);
       this.window = undefined;
+      this.overlay = undefined;
     });
 
     const shellHtml = path.join(this.options.rendererDir, "index.html");
-    await this.window.loadFile(shellHtml);
+    await Promise.all([this.window.loadFile(shellHtml), this.overlay.load()]);
 
     // Ensure the default profile starts with one clean initial tab.
     await this.createTab({
@@ -179,7 +209,8 @@ export class GordianBrowserEngine {
       activeProfileId,
       activeSpaceId: this.activeSpaceId,
       activeTabId: this.activeTabId,
-      sidebarOpen: this.sidebarOpen,
+      // The sidebar was replaced by the tab strip; the field stays for API compatibility.
+      sidebarOpen: false,
       profiles: this.profiles.list(),
       taskSpaces,
       visibleTabs,
@@ -192,13 +223,6 @@ export class GordianBrowserEngine {
       return;
     }
     this.window.webContents.send("gordian:state", this.getStateSnapshot());
-  }
-
-  toggleSidebar(force?: boolean): BrowserStateSnapshot {
-    this.sidebarOpen = force !== undefined ? force : !this.sidebarOpen;
-    this.layoutActiveViews();
-    this.broadcastState();
-    return this.getStateSnapshot();
   }
 
   focusWindow(): void {
@@ -575,11 +599,26 @@ export class GordianBrowserEngine {
       throw new Error(`Tab not found: ${tabId}`);
     }
     const wasActive = this.activeTabId === tabId;
+    this.destroyTab(tabId);
+    if (this.reselectAfterRemoval(tab, wasActive)) {
+      await this.createTab({
+        url: NEWTAB_SCHEME_URL,
+        profileId: tab.profileId,
+        spaceId: null,
+        activate: wasActive
+      });
+    }
+    this.broadcastState();
+    return this.getStateSnapshot();
+  }
+
+  /**
+   * Picks the next visible tab after `tab` was removed.
+   * Returns true when the tab was its profile's last human tab and a fresh New Tab is needed.
+   */
+  private reselectAfterRemoval(tab: InternalTab, wasActive: boolean): boolean {
     const ownerSpaceId = tab.spaceId;
     const ownerProfileId = tab.profileId;
-
-    this.destroyTab(tabId);
-
     if (ownerSpaceId) {
       const space = this.taskSpaces.get(ownerSpaceId);
       const remaining = this.getTabsForSpace(ownerSpaceId);
@@ -590,30 +629,42 @@ export class GordianBrowserEngine {
         if (remaining.length > 0) {
           this.activateTabInternal(remaining[remaining.length - 1]!.tabId);
         } else {
-          this.activeTabId = null;
-          this.layoutActiveViews();
+          // Group and human tabs share one strip, so fall back to the person's own tabs.
+          this.selectTaskSpace(null);
         }
       }
-    } else {
-      const remaining = [...this.tabs.values()].filter(
-        (t) => t.spaceId === null && t.profileId === ownerProfileId
-      );
-      if (remaining.length === 0) {
-        await this.createTab({
-          url: NEWTAB_SCHEME_URL,
-          profileId: ownerProfileId,
-          spaceId: null,
-          activate: wasActive
-        });
-      } else if (wasActive) {
-        const next = remaining[remaining.length - 1]!;
-        this.profileActiveTab.set(ownerProfileId, next.tabId);
-        this.activateTabInternal(next.tabId);
-      }
+      return false;
     }
+    const remaining = [...this.tabs.values()].filter(
+      (t) => t.spaceId === null && t.profileId === ownerProfileId
+    );
+    if (remaining.length === 0) {
+      if (wasActive) {
+        this.activeTabId = null;
+      }
+      return true;
+    }
+    if (wasActive) {
+      const next = remaining[remaining.length - 1]!;
+      this.profileActiveTab.set(ownerProfileId, next.tabId);
+      this.activateTabInternal(next.tabId);
+    }
+    return false;
+  }
 
+  /**
+   * A tab can die outside closeTab (raw CDP `Target.closeTarget`, renderer teardown). Drop its record
+   * so later layout or close calls never touch a destroyed view. No replacement New Tab is opened here:
+   * this also runs while the window is shutting down.
+   */
+  private handleTabDestroyed(tab: InternalTab): void {
+    if (this.tabs.get(tab.tabId) !== tab) {
+      return;
+    }
+    const wasActive = this.activeTabId === tab.tabId;
+    this.destroyTab(tab.tabId);
+    this.reselectAfterRemoval(tab, wasActive);
     this.broadcastState();
-    return this.getStateSnapshot();
   }
 
   async navigateTab(tabId: string, rawInput: string): Promise<TabInfo> {
@@ -729,6 +780,7 @@ export class GordianBrowserEngine {
 
   private wireWebContentsEvents(tab: InternalTab): void {
     const wc = tab.view.webContents;
+    wc.once("destroyed", () => this.handleTabDestroyed(tab));
 
     const syncNavigation = () => {
       if (wc.isDestroyed()) {
@@ -831,18 +883,19 @@ export class GordianBrowserEngine {
     if (activeView) {
       this.window.contentView.addChildView(activeView);
     }
+    // Popovers (profile menu, approval bubble) must stay above whichever page was just raised.
+    this.overlay?.raise();
   }
 
   private computeViewportBounds(): { x: number; y: number; width: number; height: number } {
     if (!this.window || this.window.isDestroyed()) {
-      return { x: 0, y: TOP_CHROME_HEIGHT, width: 1144, height: 794 };
+      return { x: 0, y: TOP_CHROME_HEIGHT, width: 1380, height: 880 - TOP_CHROME_HEIGHT };
     }
     const [contentW = 1380, contentH = 880] = this.window.getContentSize();
-    const x = this.sidebarOpen ? SIDEBAR_WIDTH : 0;
     return {
-      x,
+      x: 0,
       y: TOP_CHROME_HEIGHT,
-      width: Math.max(200, contentW - x),
+      width: Math.max(200, contentW),
       height: Math.max(160, contentH - TOP_CHROME_HEIGHT)
     };
   }
@@ -860,8 +913,10 @@ export class GordianBrowserEngine {
         // Ignore if already removed.
       }
     }
-    if (!tab.view.webContents.isDestroyed()) {
-      tab.view.webContents.close({ waitForBeforeUnload: false });
+    // Once Chromium has torn the page down the view no longer exposes its webContents.
+    const contents = tab.view.webContents as WebContents | undefined;
+    if (contents && !contents.isDestroyed()) {
+      contents.close({ waitForBeforeUnload: false });
     }
   }
 
@@ -912,6 +967,10 @@ export class GordianBrowserEngine {
       createdAt: space.createdAt
     };
   }
+}
+
+function currentFrameColor(): string {
+  return nativeTheme.shouldUseDarkColors ? FRAME_COLOR_DARK : FRAME_COLOR_LIGHT;
 }
 
 export function resolveElectronAssetPaths(metaUrl: string): {

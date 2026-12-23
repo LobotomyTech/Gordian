@@ -1,11 +1,14 @@
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { app, ipcMain, nativeTheme } from "electron";
+import { app, nativeTheme } from "electron";
 import { GordianBrowserEngine, resolveElectronAssetPaths } from "./browser-engine.js";
 import { GordianControlServer } from "./control-server.js";
+import { applyLocalNetworkRuntimePolicy, applyLocalNetworkSwitches } from "./local-network.js";
 import { installAppMenu } from "./menu.js";
-import type { DesktopStateRecord, TaskOwnership } from "./types.js";
+import { registerShellIpc } from "./shell-ipc.js";
+import { installUiShellStubs } from "./stubs-ui-shell.js";
+import type { DesktopStateRecord } from "./types.js";
 
 function readArgValue(name: string): string | undefined {
   const prefix = `${name}=`;
@@ -53,8 +56,10 @@ app.commandLine.appendSwitch("disable-blink-features", "AutomationControlled");
 app.commandLine.appendSwitch("disable-background-timer-throttling");
 app.commandLine.appendSwitch("disable-backgrounding-occluded-windows");
 app.commandLine.appendSwitch("disable-renderer-backgrounding");
+applyLocalNetworkSwitches();
 
-nativeTheme.themeSource = "dark";
+// Follow the macOS appearance like Chrome does; light is the reference look.
+nativeTheme.themeSource = "system";
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock({ stateDir });
 if (!gotSingleInstanceLock) {
@@ -136,7 +141,8 @@ async function bootstrap(): Promise<void> {
   });
   activeEngine = engine;
 
-  registerIpcHandlers(engine);
+  installUiShellStubs(engine);
+  registerShellIpc(engine);
   installAppMenu(engine);
   await engine.init();
 
@@ -197,61 +203,9 @@ async function bootstrap(): Promise<void> {
   process.stdout.write(`GORDIAN_READY ${JSON.stringify(desktopRecord)}\n`);
 }
 
-function registerIpcHandlers(engine: GordianBrowserEngine): void {
-  ipcMain.handle("gordian:get-state", () => engine.getStateSnapshot());
-  ipcMain.handle("gordian:toggle-sidebar", () => engine.toggleSidebar());
-
-  ipcMain.handle("gordian:tab:create", (_event, url?: string) => {
-    const state = engine.getStateSnapshot();
-    return engine.createTab({
-      ...(url !== undefined ? { url } : {}),
-      profileId: state.activeProfileId,
-      spaceId: state.activeSpaceId,
-      activate: true
-    });
-  });
-
-  ipcMain.handle("gordian:tab:activate", (_event, tabId: string) => engine.activateTab(tabId));
-  ipcMain.handle("gordian:tab:close", (_event, tabId: string) => engine.closeTab(tabId));
-  ipcMain.handle("gordian:tab:navigate", (_event, tabId: string, url: string) =>
-    engine.navigateTab(tabId, url)
-  );
-  ipcMain.handle("gordian:tab:back", (_event, tabId: string) => engine.goBack(tabId));
-  ipcMain.handle("gordian:tab:forward", (_event, tabId: string) => engine.goForward(tabId));
-  ipcMain.handle("gordian:tab:reload", (_event, tabId: string) => engine.reloadTab(tabId));
-
-  ipcMain.handle("gordian:profile:create", (_event, name: string) =>
-    engine.createProfile(name, true)
-  );
-  ipcMain.handle("gordian:profile:switch", (_event, profileId: string) =>
-    engine.switchProfile(profileId)
-  );
-  ipcMain.handle("gordian:profile:delete", (_event, profileId: string) =>
-    engine.deleteProfile(profileId)
-  );
-
-  ipcMain.handle("gordian:taskspace:select", (_event, spaceId: string | null) =>
-    engine.selectTaskSpace(spaceId)
-  );
-  ipcMain.handle("gordian:taskspace:create", (_event, name?: string) =>
-    engine.createOrGetTaskSpace({
-      ...(name !== undefined ? { name } : {}),
-      activate: true,
-      initialUrl: "gordian://newtab"
-    })
-  );
-  ipcMain.handle("gordian:taskspace:close", (_event, spaceId: string) =>
-    engine.closeTaskSpace(spaceId)
-  );
-  ipcMain.handle(
-    "gordian:taskspace:ownership",
-    (_event, spaceId: string, ownership: TaskOwnership) =>
-      engine.setTaskOwnership(spaceId, ownership)
-  );
-}
-
 if (gotSingleInstanceLock) {
   app.whenReady().then(() => {
+    applyLocalNetworkRuntimePolicy();
     void bootstrap().catch((err) => {
       console.error("Failed to bootstrap Gordian Electron:", err);
       app.exit(1);
