@@ -1,5 +1,6 @@
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { handleApprovalRoute } from "./approval-routes.js";
 import type { GordianBrowserEngine } from "./browser-engine.js";
 import type { CreateTabParams, CreateTaskSpaceParams, TaskOwnership } from "./types.js";
 
@@ -288,6 +289,15 @@ export class GordianControlServer {
       if (method === "POST" && pathname === "/v1/app/quit") {
         sendJson(res, 200, { quitting: true });
         setTimeout(() => this.options.onQuitRequested(), 30);
+        return;
+      }
+
+      // approvals workstream: /v1/approvals*, /v1/policy, /v1/downloads
+      const approvalRoute = await handleApprovalRoute(engine, method, pathname, parsed.searchParams, () =>
+        readJsonBody(req)
+      );
+      if (approvalRoute) {
+        sendJson(res, approvalRoute.status, approvalRoute.body);
         return;
       }
 

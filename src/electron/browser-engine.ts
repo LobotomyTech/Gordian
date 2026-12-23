@@ -8,6 +8,10 @@ import {
   session,
   type Session
 } from "electron";
+import { ApprovalBroker } from "./approval-sources.js";
+import { ApprovalCenter, type ApprovalContext } from "./approvals.js";
+import type { DownloadInfo } from "./contracts.js";
+import type { ApprovalLookup } from "./downloads.js";
 import {
   ProfileManager,
   buildCleanChromeUserAgent,
@@ -85,6 +89,8 @@ export function normalizeNavigationUrl(rawInput: string): string {
 
 export class GordianBrowserEngine {
   readonly profiles: ProfileManager;
+  readonly approvals: ApprovalCenter;
+  private readonly approvalBroker: ApprovalBroker;
   private readonly options: BrowserEngineOptions;
   private window: BrowserWindow | undefined;
   private readonly tabs = new Map<string, InternalTab>();
@@ -103,6 +109,13 @@ export class GordianBrowserEngine {
     this.options = options;
     this.controlUrl = options.controlUrl;
     this.profiles = new ProfileManager(options.stateDir);
+    this.approvals = new ApprovalCenter(options.stateDir);
+    this.approvalBroker = new ApprovalBroker(
+      this.approvals,
+      { contextFor: (lookup) => this.approvalContext(lookup) },
+      options.stateDir
+    );
+    this.approvals.onChange(() => this.broadcastState());
     this.newtabFileUrl = pathToFileURL(path.join(options.rendererDir, "newtab.html")).href;
   }
 
@@ -117,6 +130,7 @@ export class GordianBrowserEngine {
 
   async init(): Promise<void> {
     await this.profiles.init();
+    await this.approvals.init();
 
     const showWindow = !this.options.headless;
     this.window = new BrowserWindow({
@@ -183,7 +197,8 @@ export class GordianBrowserEngine {
       profiles: this.profiles.list(),
       taskSpaces,
       visibleTabs,
-      allTabs
+      allTabs,
+      pendingApprovals: this.approvals.list()
     };
   }
 
@@ -405,6 +420,7 @@ export class GordianBrowserEngine {
       throw new Error(`TaskSpace not found: ${idOrName}`);
     }
     space.ownership = ownership;
+    this.approvalBroker.refreshInterception();
     if (ownership === "human") {
       this.selectTaskSpace(space.spaceId);
       this.focusWindow();
@@ -504,6 +520,7 @@ export class GordianBrowserEngine {
 
     this.tabs.set(tabId, internalTab);
     this.wireWebContentsEvents(internalTab);
+    this.approvalBroker.attachTab(tabId, wc);
 
     // Discover the exact Chromium CDP targetId via webContents.debugger, then immediately detach.
     internalTab.targetId = await this.discoverCdpTargetId(view);
@@ -682,6 +699,31 @@ export class GordianBrowserEngine {
     return this.activeTabId;
   }
 
+  listDownloads(filter?: { spaceId?: string; tabId?: string }): DownloadInfo[] {
+    return this.approvalBroker.downloads.list(filter);
+  }
+
+  /** Attributes a confirmation to its tab, else to the isolated TaskSpace or profile of the partition. */
+  private approvalContext(lookup: ApprovalLookup): ApprovalContext {
+    const tab = lookup.tabId
+      ? this.tabs.get(lookup.tabId)
+      : [...this.tabs.values()].find((t) => lookup.webContents && t.view.webContents === lookup.webContents);
+    const space = tab?.spaceId
+      ? this.taskSpaces.get(tab.spaceId)
+      : [...this.taskSpaces.values()].find((s) => s.isolated && s.partition === lookup.partition);
+    const profileId =
+      tab?.profileId ??
+      space?.profileId ??
+      this.profiles.list().find((p) => p.partition === lookup.partition)?.id ??
+      this.profiles.getActiveProfileId();
+    return {
+      tabId: tab?.tabId ?? null,
+      spaceId: space?.spaceId ?? null,
+      profileId,
+      agent: space?.ownership === "agent"
+    };
+  }
+
   private configureSession(partition: string): Session {
     const ses = session.fromPartition(partition);
     if (this.configuredPartitions.has(partition)) {
@@ -690,12 +732,7 @@ export class GordianBrowserEngine {
     this.configuredPartitions.add(partition);
 
     ses.setUserAgent(buildCleanChromeUserAgent(ses.getUserAgent()));
-
-    // Deny unexpected permission prompts by default so neither human nor agent workflows deadlock.
-    ses.setPermissionRequestHandler((_webContents, permission, callback) => {
-      const autoAllowed = new Set(["clipboard-read", "clipboard-sanitized-write", "fullscreen"]);
-      callback(autoAllowed.has(permission));
-    });
+    this.approvalBroker.attachSession(partition, ses);
 
     return ses;
   }
