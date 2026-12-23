@@ -7,7 +7,8 @@
   "main": "./dist/src/electron/main.js",
   "types": "./dist/src/index.d.ts",
   "bin": {
-    "gordian": "./dist/src/cli.js"
+    "gordian": "./dist/src/cli.js",
+    "gordian-mcp": "./dist/src/mcp/main.js"
   },
   "exports": {
     ".": {
@@ -18,7 +19,7 @@
   "scripts": {
     "clean": "rm -rf dist release",
     "copy:assets": "mkdir -p dist/src/electron/renderer && cp src/electron/preload.cjs dist/src/electron/preload.cjs && cp -R src/electron/renderer/. dist/src/electron/renderer/",
-    "build": "tsc -p tsconfig.json && npm run copy:assets && chmod +x dist/src/cli.js",
+    "build": "tsc -p tsconfig.json && npm run copy:assets && chmod +x dist/src/cli.js dist/src/mcp/main.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test dist/tests/*.test.js",
     "start:desktop": "npm run build && env -u ELECTRON_RUN_AS_NODE ./node_modules/.bin/electron dist/src/electron/main.js",
