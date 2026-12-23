@@ -1,3 +1,5 @@
+import type { PendingApproval } from "./contracts.js";
+
 export interface ProfileInfo {
   id: string;
   name: string;
@@ -54,6 +56,8 @@ export interface BrowserStateSnapshot {
   visibleTabs: TabInfo[];
   /** All tabs across profiles and task spaces. */
   allTabs: TabInfo[];
+  /** Confirmations waiting for a human or agent decision. */
+  pendingApprovals: PendingApproval[];
 }
 
 export interface DesktopStateRecord {

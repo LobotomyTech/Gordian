@@ -254,4 +254,43 @@ describe("Electron built-in Chromium desktop browser E2E", () => {
     assert.equal(persisted.ls, "work-secret-42");
     await verifyTask.finish();
   });
+
+  it("keeps WebRTC off LAN interfaces so macOS never raises the Local Network prompt", async () => {
+    const task = await runtime.createTask({ name: "webrtc-lan-guard", profileId: "default" });
+    const page = task.page("p1");
+    assert.ok(page);
+    await page.goto(baseUrl);
+
+    const gatherTimeoutMs = 3_000;
+    const candidates = await page.evaluate(async (timeoutMs: number) => {
+      const pc = new RTCPeerConnection();
+      const found: string[] = [];
+      pc.addEventListener("icecandidate", (event) => {
+        if (event.candidate?.candidate) {
+          found.push(event.candidate.candidate);
+        }
+      });
+      pc.createDataChannel("probe");
+      await pc.setLocalDescription(await pc.createOffer());
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, timeoutMs);
+        pc.addEventListener("icegatheringstatechange", () => {
+          if (pc.iceGatheringState === "complete") {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      });
+      pc.close();
+      return found;
+    }, gatherTimeoutMs);
+
+    const hostCandidates = candidates.filter((candidate) => / typ host/.test(candidate));
+    assert.deepEqual(
+      hostCandidates,
+      [],
+      "WebRTC must not bind LAN/link-local interfaces or publish mDNS host candidates"
+    );
+    await task.finish();
+  });
 });
