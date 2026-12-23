@@ -529,7 +529,7 @@ export class GordianPage {
     if (this.crashed && !CRASH_RECOVERY_METHODS.has(method)) {
       throw new PageCrashedError(this.label);
     }
-    if (this.pendingDialog && !DIALOG_SAFE_METHODS.has(method)) {
+    if (this.pendingDialog && !DIALOG_SAFE_METHODS.has(method) && (await this.isDialogStillOpen())) {
       throw new DialogOpenError(this.pendingDialog);
     }
     const op = this.cdp.send<TResult>(method, params, sessionId ?? this.currentSessionId, options);
@@ -1426,6 +1426,24 @@ export class GordianPage {
 
   async dismissDialog(): Promise<void> {
     await this.resolveDialog(false);
+  }
+
+  /**
+   * A dialog answered through the approval center (by the human or another process) is closed by
+   * the browser without a Page.javascriptDialogClosed event reaching this session, so the pending
+   * flag is re-checked against the tab's approvals before failing a command.
+   */
+  private async isDialogStillOpen(): Promise<boolean> {
+    if (!this.bridge) {
+      return true;
+    }
+    const pending = await listTabApprovals(this.bridge, "dialog");
+    if (pending.length > 0) {
+      return true;
+    }
+    this.pendingDialog = undefined;
+    this.dialogSessionId = undefined;
+    return false;
   }
 
   /**
