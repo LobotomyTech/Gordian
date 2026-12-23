@@ -1,6 +1,8 @@
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { GordianBrowserEngine } from "./browser-engine.js";
+import type { ImportRequest } from "./contracts.js";
+import { ImportServiceError } from "./import-service.js";
 import type { CreateTabParams, CreateTaskSpaceParams, TaskOwnership } from "./types.js";
 
 export interface ControlServerOptions {
@@ -291,10 +293,61 @@ export class GordianControlServer {
         return;
       }
 
+      if (await this.handleImportRoute(method, pathname, parsed.searchParams, req, res)) {
+        return;
+      }
+
       sendJson(res, 404, { error: `Not found: ${method} ${pathname}` });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       sendJson(res, 500, { error: message });
+    }
+  }
+
+  /* ---------------- chrome-import workstream: import + saved-login routes ---------------- */
+  private async handleImportRoute(
+    method: string,
+    pathname: string,
+    query: URLSearchParams,
+    req: IncomingMessage,
+    res: ServerResponse
+  ): Promise<boolean> {
+    const importer = this.options.engine.importer;
+    try {
+      if (method === "GET" && pathname === "/v1/import/sources") {
+        sendJson(res, 200, { sources: await importer.listSourceProfiles() });
+        return true;
+      }
+      if (method === "POST" && pathname === "/v1/import") {
+        const body = await readJsonBody<ImportRequest>(req);
+        sendJson(res, 200, await importer.importFromChrome(body));
+        return true;
+      }
+      const profileMatch = pathname.match(/^\/v1\/profiles\/([^/]+)\/(logins|extensions)$/);
+      if (method === "GET" && profileMatch) {
+        const profileId = decodeURIComponent(profileMatch[1]!);
+        if (profileMatch[2] === "extensions") {
+          sendJson(res, 200, { extensions: importer.listExtensions(profileId) });
+          return true;
+        }
+        const origin = query.get("origin") ?? undefined;
+        sendJson(res, 200, { logins: await importer.listSavedLogins(profileId, origin) });
+        return true;
+      }
+      const fillMatch = pathname.match(/^\/v1\/tabs\/([^/]+)\/fill-login$/);
+      if (method === "POST" && fillMatch) {
+        const body = await readJsonBody<{ username?: string }>(req);
+        const options = typeof body.username === "string" ? { username: body.username } : {};
+        sendJson(res, 200, await importer.fillSavedLogin(decodeURIComponent(fillMatch[1]!), options));
+        return true;
+      }
+      return false;
+    } catch (err) {
+      if (err instanceof ImportServiceError) {
+        sendJson(res, err.status, { error: err.message });
+        return true;
+      }
+      throw err;
     }
   }
 }

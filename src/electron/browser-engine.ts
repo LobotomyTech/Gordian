@@ -13,6 +13,7 @@ import {
   buildCleanChromeUserAgent,
   getProfilePartition
 } from "./profile-manager.js";
+import { ChromeImportService } from "./import-service.js";
 import type {
   BrowserStateSnapshot,
   CreateTabParams,
@@ -85,6 +86,7 @@ export function normalizeNavigationUrl(rawInput: string): string {
 
 export class GordianBrowserEngine {
   readonly profiles: ProfileManager;
+  readonly importer: ChromeImportService;
   private readonly options: BrowserEngineOptions;
   private window: BrowserWindow | undefined;
   private readonly tabs = new Map<string, InternalTab>();
@@ -104,6 +106,17 @@ export class GordianBrowserEngine {
     this.controlUrl = options.controlUrl;
     this.profiles = new ProfileManager(options.stateDir);
     this.newtabFileUrl = pathToFileURL(path.join(options.rendererDir, "newtab.html")).href;
+    this.importer = new ChromeImportService({
+      stateDir: options.stateDir,
+      profiles: this.profiles,
+      openSession: (partition) => this.configureSession(partition),
+      isSessionOpen: (partition) => this.configuredPartitions.has(partition),
+      getTab: (tabId) => {
+        const tab = this.tabs.get(tabId);
+        return tab ? { webContents: tab.view.webContents, profileId: tab.profileId } : undefined;
+      },
+      onProfilesChanged: () => this.broadcastState()
+    });
   }
 
   setControlUrl(url: string): void {
@@ -697,6 +710,8 @@ export class GordianBrowserEngine {
       callback(autoAllowed.has(permission));
     });
 
+    // Re-apply imported extensions and settings: Electron does not remember them across restarts.
+    this.importer.attachSession(partition, ses);
     return ses;
   }
 
