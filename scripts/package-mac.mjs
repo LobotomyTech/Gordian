@@ -61,6 +61,9 @@ async function main() {
     appBundleId: "com.lobotomytech.gordian",
     appCategoryType: "public.app-category.productivity",
     icon: existsSync(icnsPath) ? icnsPath : undefined,
+    // Agents keep driving pages while the window is hidden or the screen is locked; App Nap would
+    // otherwise throttle the whole app once it has no visible, focused window.
+    extendInfo: { NSAppSleepDisabled: true },
     overwrite: true,
     asar: false,
     prune: false

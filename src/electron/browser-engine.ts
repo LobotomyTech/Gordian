@@ -12,6 +12,7 @@ import { ApprovalBroker } from "./approval-sources.js";
 import { ApprovalCenter, type ApprovalContext } from "./approvals.js";
 import type { DownloadInfo } from "./contracts.js";
 import type { ApprovalLookup } from "./downloads.js";
+import { BackgroundController } from "./background.js";
 import {
   ProfileManager,
   buildCleanChromeUserAgent,
@@ -67,6 +68,8 @@ export interface BrowserEngineOptions {
   webSocketDebuggerUrl: string;
   controlUrl: string;
   headless?: boolean;
+  /** Launched by the CLI/daemon/MCP: show the window without activating the app. */
+  launchInactive?: boolean;
   rendererDir: string;
   preloadPath: string;
 }
@@ -93,6 +96,7 @@ export class GordianBrowserEngine {
   readonly approvals: ApprovalCenter;
   private readonly approvalBroker: ApprovalBroker;
   readonly importer: ChromeImportService;
+  readonly background: BackgroundController;
   private readonly options: BrowserEngineOptions;
   private window: BrowserWindow | undefined;
   private readonly tabs = new Map<string, InternalTab>();
@@ -118,6 +122,7 @@ export class GordianBrowserEngine {
       options.stateDir
     );
     this.approvals.onChange(() => this.broadcastState());
+    this.background = new BackgroundController(options.stateDir);
     this.newtabFileUrl = pathToFileURL(path.join(options.rendererDir, "newtab.html")).href;
     this.importer = new ChromeImportService({
       stateDir: options.stateDir,
@@ -144,14 +149,17 @@ export class GordianBrowserEngine {
   async init(): Promise<void> {
     await this.profiles.init();
     await this.approvals.init();
+    await this.background.load();
 
     const showWindow = !this.options.headless;
+    // Agent-started launches must never take focus from whatever the person is doing.
+    const showInactive = showWindow && this.options.launchInactive === true;
     this.window = new BrowserWindow({
       width: 1380,
       height: 880,
       minWidth: 880,
       minHeight: 560,
-      show: showWindow,
+      show: showWindow && !showInactive,
       title: "Gordian",
       backgroundColor: "#111214",
       titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "default",
@@ -166,6 +174,10 @@ export class GordianBrowserEngine {
       }
     });
 
+    if (showInactive) {
+      this.window.showInactive();
+    }
+    this.background.attachWindow(this.window);
     this.window.on("resize", () => this.layoutActiveViews());
     this.window.on("closed", () => {
       this.window = undefined;
@@ -216,6 +228,7 @@ export class GordianBrowserEngine {
   }
 
   broadcastState(): void {
+    this.background.setAgentWorkActive(this.taskSpaces.size > 0);
     if (!this.window || this.window.isDestroyed()) {
       return;
     }
@@ -496,7 +509,9 @@ export class GordianBrowserEngine {
         contextIsolation: true,
         sandbox: true,
         nodeIntegration: false,
-        spellcheck: true
+        spellcheck: true,
+        // Agent tabs must keep timers, rAF and painting running while hidden, minimised or occluded.
+        backgroundThrottling: false
       }
     });
     // Use standard Chromium page canvas (#ffffff) so sites without explicit body background (e.g. HN) render cleanly;

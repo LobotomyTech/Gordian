@@ -282,6 +282,52 @@ export class GordianControlServer {
         }
       }
 
+      /* ---- mcp-background: background mode + window visibility ---- */
+      if (pathname === "/v1/background" && (method === "GET" || method === "POST")) {
+        if (method === "POST") {
+          const body = await readJsonBody<{ runInBackground?: unknown }>(req);
+          if (typeof body.runInBackground !== "boolean") {
+            sendJson(res, 400, { error: "runInBackground must be a boolean" });
+            return;
+          }
+          await engine.background.set({ runInBackground: body.runInBackground });
+        }
+        sendJson(res, 200, engine.background.get());
+        return;
+      }
+
+      if (pathname === "/v1/window" && (method === "GET" || method === "POST")) {
+        const win = engine.getWindow();
+        if (!win || win.isDestroyed()) {
+          sendJson(res, 409, { error: "Browser window is not available" });
+          return;
+        }
+        if (method === "POST") {
+          const body = await readJsonBody<{ state?: unknown }>(req);
+          if (body.state === "hidden") win.hide();
+          else if (body.state === "minimized") win.minimize();
+          // "shown" restores without activating; only /v1/window/focus may take focus.
+          else if (body.state === "shown") win.showInactive();
+          // Same as the window's close button: hides in background mode, otherwise quits.
+          else if (body.state === "closed") {
+            sendJson(res, 200, { closing: true });
+            setImmediate(() => win.close());
+            return;
+          } else {
+            sendJson(res, 400, { error: 'state must be "hidden", "minimized", "shown" or "closed"' });
+            return;
+          }
+        }
+        sendJson(res, 200, {
+          visible: win.isVisible(),
+          minimized: win.isMinimized(),
+          focused: win.isFocused(),
+          powerBlockerActive: engine.background.isPowerBlockerActive()
+        });
+        return;
+      }
+      /* ---- end mcp-background ---- */
+
       if (method === "POST" && pathname === "/v1/window/focus") {
         engine.focusWindow();
         sendJson(res, 200, { ok: true });

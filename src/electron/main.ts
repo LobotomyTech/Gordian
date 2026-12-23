@@ -45,6 +45,12 @@ const controlPort = Number.parseInt(
 );
 
 const headless = hasArgFlag("--headless") || process.env.GORDIAN_HEADLESS === "1";
+
+/** The CLI, daemon and MCP server always pass --control-port; a person opening Gordian.app does not. */
+function isAgentLaunch(argv: readonly string[]): boolean {
+  return argv.some((arg) => arg === "--control-port" || arg.startsWith("--control-port="));
+}
+const launchedByAgent = isAgentLaunch(process.argv);
 const userDataDir = path.join(stateDir, "electron-data");
 
 app.setName("Gordian");
@@ -100,8 +106,11 @@ async function removeStateIfOwned(filePath: string, pid: number): Promise<void> 
 let activeEngine: GordianBrowserEngine | undefined;
 let activeServer: GordianControlServer | undefined;
 
-app.on("second-instance", () => {
-  activeEngine?.focusWindow();
+app.on("second-instance", (_event, argv) => {
+  // A duplicate agent launch must not pull the window forward; a person re-opening the app should.
+  if (!isAgentLaunch(argv)) {
+    activeEngine?.focusWindow();
+  }
 });
 
 app.on("activate", () => {
@@ -113,6 +122,7 @@ app.on("window-all-closed", () => {
 });
 
 app.on("before-quit", () => {
+  activeEngine?.background.markQuitting();
   const desktopFile = path.join(stateDir, "desktop.json");
   const daemonFile = path.join(stateDir, "daemon.json");
   void activeServer?.stop();
@@ -133,6 +143,7 @@ async function bootstrap(): Promise<void> {
     webSocketDebuggerUrl,
     controlUrl: "",
     headless,
+    launchInactive: launchedByAgent,
     rendererDir,
     preloadPath
   });
