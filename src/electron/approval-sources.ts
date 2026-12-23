@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import type { Session, WebContents } from "electron";
 import { ApprovalError, type ApprovalCenter, type ApprovalContext } from "./approvals.js";
+import { DISPLAY_CAPTURE_PERMISSION, DeviceApprovals, type DeviceRuntime } from "./approval-devices.js";
 import type { ApprovalDecision } from "./contracts.js";
 import { DownloadTracker, originOf, type ApprovalHost } from "./downloads.js";
 
@@ -107,6 +108,7 @@ function hostOf(rawUrl: string): string {
 /** Routes every Chromium confirmation for Gordian sessions and tabs into the ApprovalCenter. */
 export class ApprovalBroker {
   readonly downloads: DownloadTracker;
+  readonly devices: DeviceApprovals;
   private readonly grants = new Map<string, boolean>();
   private readonly tabs = new Map<string, TrackedTab>();
   private interceptFingerprint = "";
@@ -114,9 +116,11 @@ export class ApprovalBroker {
   constructor(
     private readonly center: ApprovalCenter,
     private readonly host: ApprovalHost,
-    stateDir: string
+    stateDir: string,
+    deviceRuntime: DeviceRuntime
   ) {
     this.downloads = new DownloadTracker(center, host, stateDir);
+    this.devices = new DeviceApprovals(center, host, deviceRuntime);
     center.onChange(() => {
       const policy = center.getPolicy();
       const fingerprint = `${policy.agent["file-chooser"]}|${policy.human["file-chooser"]}`;
@@ -135,6 +139,7 @@ export class ApprovalBroker {
       this.checkPermission(partition, webContents, permission, requestingOrigin)
     );
     this.downloads.attachSession(partition, ses);
+    this.devices.attachSession(partition, ses);
   }
 
   attachTab(tabId: string, wc: WebContents): void {
@@ -142,6 +147,7 @@ export class ApprovalBroker {
     this.wireJsDialogs(tabId, wc);
     this.attachDebugger(tabId, wc);
     this.wireNavigationPrompts(tabId, wc);
+    this.devices.attachTab(tabId, wc);
     wc.once("destroyed", () => {
       this.tabs.delete(tabId);
       this.center.dropWhere((approval) => approval.tabId === tabId && approval.kind !== "download");
@@ -166,7 +172,9 @@ export class ApprovalBroker {
     callback: (granted: boolean) => void,
     details: PermissionDetailsLike
   ): void {
-    if (AUTO_ALLOWED_PERMISSIONS.has(permission)) {
+    // Screen sharing is asked each time by the display-media handler; asking here as well would ask
+    // twice and remember a grant per origin.
+    if (AUTO_ALLOWED_PERMISSIONS.has(permission) || permission === DISPLAY_CAPTURE_PERMISSION) {
       callback(true);
       return;
     }

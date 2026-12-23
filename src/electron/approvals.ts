@@ -19,7 +19,10 @@ export const APPROVAL_KINDS: readonly ApprovalKind[] = [
   "basic-auth",
   "certificate",
   "beforeunload",
-  "external-protocol"
+  "external-protocol",
+  "print",
+  "device",
+  "client-certificate"
 ];
 
 const POLICY_ACTIONS: readonly ApprovalPolicyAction[] = ["ask", "allow", "deny"];
@@ -43,7 +46,11 @@ export function defaultApprovalPolicy(): ApprovalPolicy {
       "basic-auth": "ask",
       certificate: "deny",
       beforeunload: "allow",
-      "external-protocol": "deny"
+      "external-protocol": "deny",
+      // Agents get a PDF in the download folder instead of the system print panel.
+      print: "allow",
+      device: "deny",
+      "client-certificate": "deny"
     },
     human: {
       download: "allow",
@@ -53,7 +60,10 @@ export function defaultApprovalPolicy(): ApprovalPolicy {
       "basic-auth": "ask",
       certificate: "deny",
       beforeunload: "allow",
-      "external-protocol": "ask"
+      "external-protocol": "ask",
+      print: "ask",
+      device: "ask",
+      "client-certificate": "ask"
     },
     timeoutMs: DEFAULT_TIMEOUT_MS
   };
@@ -294,6 +304,20 @@ export class ApprovalCenter implements ApprovalCenterApi {
         this.markHandled(entry.approval.id, decision, "policy");
       }
     }
+  }
+
+  /**
+   * Replaces what a pending request shows, for sources whose options grow while it waits (a
+   * Bluetooth scan). Keeping the id lets a decision already in flight still land. False once settled.
+   */
+  updateDetail(id: string, detail: PendingApproval["detail"]): boolean {
+    const entry = this.pending.get(id);
+    if (!entry) {
+      return false;
+    }
+    entry.approval.detail = detail;
+    this.emitChange();
+    return true;
   }
 
   waitFor(filter: ApprovalFilter, timeoutMs: number): Promise<PendingApproval> {

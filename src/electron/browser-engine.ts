@@ -5,8 +5,10 @@ import {
   BrowserWindow,
   WebContentsView,
   app,
+  desktopCapturer,
   nativeTheme,
   session,
+  webContents,
   type Session,
   type WebContents
 } from "electron";
@@ -132,10 +134,17 @@ export class GordianBrowserEngine {
     this.approvalBroker = new ApprovalBroker(
       this.approvals,
       { contextFor: (lookup) => this.approvalContext(lookup) },
-      options.stateDir
+      options.stateDir,
+      {
+        webContentsFromFrame: (frame) => webContents.fromFrame(frame),
+        getScreenSources: () => desktopCapturer.getSources({ types: ["screen"] })
+      }
     );
+    this.approvalBroker.devices.attachApp(app);
     this.approvals.onChange(() => this.broadcastState());
     this.background = new BackgroundController(options.stateDir);
+    // Background mode changes who answers prompts on plain tabs, so the file picker hook must follow.
+    this.background.onChange(() => this.approvalBroker.refreshInterception());
     this.importer = new ChromeImportService({
       stateDir: options.stateDir,
       profiles: this.profiles,
@@ -806,8 +815,16 @@ export class GordianBrowserEngine {
       tabId: tab?.tabId ?? null,
       spaceId: space?.spaceId ?? null,
       profileId,
-      agent: space?.ownership === "agent"
+      agent: space ? space.ownership === "agent" : this.isUnattended()
     };
+  }
+
+  /**
+   * Nobody can answer a prompt on a hidden or headless window, so plain tabs then follow the agent
+   * policy as well; otherwise a native picker would open on an invisible window and stall.
+   */
+  private isUnattended(): boolean {
+    return this.options.headless === true || this.background.get().runInBackground;
   }
 
   private configureSession(partition: string): Session {

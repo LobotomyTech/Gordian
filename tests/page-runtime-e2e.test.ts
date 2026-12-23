@@ -43,6 +43,12 @@ describe("page runtime under Electron (dialogs, navigation, crashes, frames, act
   const pages: Record<string, () => string> = {
     "/": () =>
       html("Home", `<button id="alert" onclick="alert('hello')">Alert</button><div id="out">idle</div>`),
+    "/icon-button": () =>
+      html(
+        "Icon button",
+        `<div class="download-btn" onclick="document.getElementById('out').textContent='downloading'"><i class="icon"></i>Download client</div>
+         <div id="out">idle</div>`
+      ),
     "/missing": () => html("Missing", "gone"),
     "/hash": () => html("Hash", `<h1 id="top">Top</h1><div style="height:3000px"></div><h2 id="sec">Section</h2>`),
     "/overlay": () =>
@@ -162,6 +168,12 @@ describe("page runtime under Electron (dialogs, navigation, crashes, frames, act
     const predicate = await elapsed(() => page.waitForFunction("false", undefined, { timeoutMs: 400 }));
     assert.match(String(predicate.error), /Timed out \(400ms\)/);
     assert.ok(predicate.ms < FAST_MS);
+  });
+
+  it("clicks text inside an element that also holds an icon", async () => {
+    await page.goto(`${base}/icon-button`);
+    await page.click("text=Download client");
+    assert.equal(await page.evaluate(() => document.getElementById("out")?.textContent), "downloading");
   });
 
   it("checks actionability: covered, disabled, then clickable", async () => {

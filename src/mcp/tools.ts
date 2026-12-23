@@ -12,7 +12,10 @@ const APPROVAL_KINDS = [
   "basic-auth",
   "certificate",
   "beforeunload",
-  "external-protocol"
+  "external-protocol",
+  "print",
+  "device",
+  "client-certificate"
 ] as const;
 
 const taskProp: PropertySchema = {
@@ -263,16 +266,21 @@ function appTools(backend: GordianMcpBackend): ToolDefinition[] {
     } },
     ownershipTool(backend, "task_handoff", "human", "Hand a task to the person at the computer (shows its tabs). Use for CAPTCHAs, SMS codes or anything needing a human; agent actions should pause until task_resume."),
     ownershipTool(backend, "task_resume", "agent", "Take a task back from the person after they finish."),
-    { name: "approvals_list", description: "List pending requests that need a decision (downloads, permissions, dialogs, file choosers, sign-in prompts, certificate errors, leave-page prompts, external apps).", inputSchema: schema({ task: taskProp }), handler: async (args) =>
+    { name: "approvals_list", description: "List pending requests that need a decision (downloads, permissions, dialogs, file choosers, sign-in prompts, certificate errors, leave-page prompts, external apps, printing, device choosers, client certificates).", inputSchema: schema({ task: taskProp }), handler: async (args) =>
       json(await backend.control("GET", `/v1/approvals${await spaceQuery(backend, args)}`)) },
     { name: "approvals_resolve", description: "Allow or deny a pending request by id.", inputSchema: schema({
       id: { type: "string", description: "Approval id from approvals_list or approvals_wait." },
       decision: { type: "string", enum: ["allow", "deny"] },
       promptText: { type: "string", description: "Answer text for a prompt() dialog." },
-      files: { type: "array", items: { type: "string" }, description: "Absolute paths for a file chooser." }
+      files: { type: "array", items: { type: "string" }, description: "Absolute paths for a file chooser." },
+      savePath: { type: "string", description: "Absolute path to save a download or a printed PDF to." },
+      deviceId: { type: "string", description: "Device id from the request's devices list." },
+      certificateFingerprint: { type: "string", description: "Fingerprint from the request's certificates list." },
+      username: { type: "string", description: "User name for a sign-in prompt." },
+      password: { type: "string", description: "Password for a sign-in prompt. Passed to the site only; never stored." }
     }, ["id", "decision"]), handler: async (args) => {
-      const { decision, promptText, files } = args;
-      const body = { decision, by: "agent", ...(promptText !== undefined ? { promptText } : {}), ...(files !== undefined ? { files } : {}) };
+      const { id: _id, ...answer } = args;
+      const body = { ...answer, by: "agent" };
       return json(await backend.control("POST", `/v1/approvals/${encodeURIComponent(str(args, "id"))}/resolve`, body));
     } },
     { name: "approvals_wait", description: "Wait until a request needing a decision appears, then return it.", inputSchema: schema({

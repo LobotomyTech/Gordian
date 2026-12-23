@@ -25,7 +25,10 @@ const APPROVAL_KINDS: readonly ApprovalKind[] = [
   "basic-auth",
   "certificate",
   "beforeunload",
-  "external-protocol"
+  "external-protocol",
+  "print",
+  "device",
+  "client-certificate"
 ];
 const POLICY_ACTIONS: readonly ApprovalPolicyAction[] = ["ask", "allow", "deny"];
 const IMPORT_ITEMS: readonly ImportItem[] = ["cookies", "extensions", "passwords", "bookmarks"];
@@ -82,6 +85,16 @@ async function runApprovals(inv: CliInvocation, daemon: GordianDaemon, waitMs: n
     if (text !== undefined) decision.promptText = text;
     if (files.length > 0) decision.files = files.map((f) => path.resolve(f));
     if (savePath !== undefined) decision.savePath = path.resolve(savePath);
+    const device = optString(inv, "device");
+    const certificate = optString(inv, "certificate");
+    const username = optString(inv, "username");
+    if (device !== undefined) decision.deviceId = device;
+    if (certificate !== undefined) decision.certificateFingerprint = certificate;
+    // The password is read from GORDIAN_AUTH_PASSWORD so it never shows up in the process list.
+    if (username !== undefined) {
+      decision.username = username;
+      decision.password = process.env.GORDIAN_AUTH_PASSWORD ?? "";
+    }
     print(await daemon.controlRequest("POST", `/v1/approvals/${encodeURIComponent(id!)}/resolve`, decision));
     return 0;
   }

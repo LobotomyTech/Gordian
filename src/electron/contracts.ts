@@ -15,7 +15,10 @@ export type ApprovalKind =
   | "basic-auth"
   | "certificate"
   | "beforeunload"
-  | "external-protocol";
+  | "external-protocol"
+  | "print"
+  | "device"
+  | "client-certificate";
 
 /** What happens to a new request of a given kind before anyone looks at it. */
 export type ApprovalPolicyAction = "ask" | "allow" | "deny";
@@ -46,7 +49,7 @@ export interface PendingApproval {
 
 export interface ApprovalDecision {
   decision: "allow" | "deny";
-  /** dialog: prompt() text. */
+  /** dialog: prompt() text. device: the PIN when Bluetooth pairing asks for one. */
   promptText?: string;
   /** file-chooser: absolute paths to provide. */
   files?: string[];
@@ -55,6 +58,10 @@ export interface ApprovalDecision {
   /** basic-auth: credentials are passed through to Chromium and never logged or stored. */
   username?: string;
   password?: string;
+  /** device: id from `detail.devices` of the chooser (Bluetooth, HID, serial, USB). */
+  deviceId?: string;
+  /** client-certificate: fingerprint from `detail.certificates`. */
+  certificateFingerprint?: string;
 }
 
 export interface ResolvedApproval extends PendingApproval {

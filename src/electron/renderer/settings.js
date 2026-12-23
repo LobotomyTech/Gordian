@@ -14,7 +14,10 @@ const POLICY_LABELS = [
   ["basic-auth", "Sign-in prompts"],
   ["certificate", "Certificate warnings"],
   ["beforeunload", "Leave-page warnings"],
-  ["external-protocol", "Open external apps"]
+  ["external-protocol", "Open external apps"],
+  ["print", "Printing"],
+  ["device", "Connect to devices"],
+  ["client-certificate", "Security certificates"]
 ];
 const POLICY_ACTIONS = [["ask", "Ask"], ["allow", "Allow"], ["deny", "Block"]];
 const RESOLVED_BY = { human: "by you", agent: "by an agent", policy: "by your settings", timeout: "after no response" };
@@ -163,17 +166,23 @@ function sourceLabel(source) {
 }
 
 async function loadSources() {
+  let accessDenied = false;
   try {
-    sources = await api.listImportSources();
+    ({ sources, accessDenied } = await api.listImportSources());
   } catch (err) {
     console.error("Failed to list Chrome profiles", err);
     sources = [];
+  }
+  const result = $("#import-result");
+  result.hidden = !accessDenied;
+  if (accessDenied) {
+    result.replaceChildren("To import, allow Gordian to read your Chrome data: open System Settings > Privacy & Security > Full Disk Access, turn on Gordian, then reopen this page.");
   }
   const select = $("#source-profile");
   const previous = select.value;
   select.replaceChildren(...(sources.length
     ? sources.map((s) => el("option", { value: s.dir }, sourceLabel(s)))
-    : [el("option", { value: "" }, "No Chrome profiles found")]));
+    : [el("option", { value: "" }, accessDenied ? "Chrome data not available" : "No Chrome profiles found")]));
   select.disabled = sources.length === 0;
   const preferred = sources.find((s) => s.dir === previous) ?? sources[sources.length - 1];
   if (preferred) select.value = preferred.dir;
