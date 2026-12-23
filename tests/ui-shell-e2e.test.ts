@@ -174,6 +174,8 @@ describe("Chrome-style browser frame", () => {
       return page;
     };
 
+    // Agents are denied site permissions by default; ask instead so a pending request exists.
+    await control("POST", "/v1/policy", { agent: { permission: "ask" } });
     const { tab: agentTab } = await control<{ tab: TabInfo }>("POST", "/v1/taskspaces", {
       name: "Inbox cleanup",
       // Distinct URL: the ui-shell approvals stub attributes requests to tabs by URL.
@@ -187,7 +189,13 @@ describe("Chrome-style browser frame", () => {
     await new Promise((r) => setTimeout(r, NO_BUBBLE_GRACE_MS));
     assert.equal(await evaluate<number>(overlayClient, `document.querySelectorAll(".bubble").length`), 0);
 
-    const { tab } = await control<{ tab: TabInfo }>("POST", "/v1/tabs", { url: `${baseUrl}/?ask`, activate: true });
+    // Headless windows count as unattended, so the person's tab lives in a task they own.
+    const { tab } = await control<{ tab: TabInfo }>("POST", "/v1/taskspaces", {
+      name: "My tab",
+      initialUrl: `${baseUrl}/?ask`
+    });
+    await control("POST", "/v1/taskspaces/My%20tab/ownership", { ownership: "human" });
+    await control("POST", `/v1/tabs/${tab.tabId}/activate`);
     const page = await requestNotifications(tab);
     const bubbleText = await waitFor("approval bubble", () =>
       evaluate<string | false>(overlayClient, `(() => {
@@ -204,6 +212,8 @@ describe("Chrome-style browser frame", () => {
     const after = await state();
     assert.equal(after.pendingApprovals?.some((a) => a.tabId === tab.tabId), false);
     await control("DELETE", "/v1/taskspaces/Inbox%20cleanup");
+    await control("DELETE", "/v1/taskspaces/My%20tab");
+    await control("POST", "/v1/policy", { agent: { permission: "deny" } });
   });
 
   it("forgets tabs closed directly through CDP so later closes keep working", async () => {

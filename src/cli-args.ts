@@ -135,7 +135,7 @@ export const COMMANDS: Readonly<Record<string, CommandSpec>> = {
   approvals: {
     usage: [
       "gordian approvals list [--space <name>] [--tab <id>] | history [--limit <n>]",
-      "gordian approvals allow <id> [--text <promptText>] [--files <path>]... [--save-path <path>]",
+      "gordian approvals allow <id> [--text <promptText>] [--files <path>]... [--save-path <path>] [--device <id>] [--certificate <fingerprint>] [--username <name>]",
       "gordian approvals deny <id>",
       "gordian approvals wait [--kind <kind>] [--space <name>] [--tab <id>] [--timeout <ms>]"
     ],
@@ -146,6 +146,9 @@ export const COMMANDS: Readonly<Record<string, CommandSpec>> = {
       text: STR,
       files: { type: "string", multiple: true },
       "save-path": STR,
+      device: STR,
+      certificate: STR,
+      username: STR,
       limit: STR
     },
     subcommands: { list: NO_ARGS, history: NO_ARGS, allow: ONE_ARG, deny: ONE_ARG, wait: NO_ARGS }

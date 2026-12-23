@@ -85,11 +85,6 @@ export interface BrowserEngineOptions {
   headless?: boolean;
   /** Launched by the CLI/daemon/MCP: show the window without activating the app. */
   launchInactive?: boolean;
-  /**
-   * Started by the CLI, daemon or MCP server. Tabs outside a TaskSpace then follow the agent
-   * approval policy too, because nobody is watching the window to answer a native picker.
-   */
-  agentDriven?: boolean;
   rendererDir: string;
   preloadPath: string;
 }
@@ -821,8 +816,12 @@ export class GordianBrowserEngine {
     };
   }
 
+  /**
+   * Nobody can answer a prompt on a hidden or headless window, so plain tabs then follow the agent
+   * policy as well; otherwise a native picker would open on an invisible window and stall.
+   */
   private isUnattended(): boolean {
-    return this.options.agentDriven === true || this.options.headless === true || this.background.get().runInBackground;
+    return this.options.headless === true || this.background.get().runInBackground;
   }
 
   private configureSession(partition: string): Session {

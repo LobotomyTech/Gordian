@@ -152,7 +152,6 @@ async function bootstrap(): Promise<void> {
     controlUrl: "",
     headless,
     launchInactive: launchedByAgent,
-    agentDriven: launchedByAgent,
     rendererDir,
     preloadPath
   });
