@@ -10,6 +10,27 @@ import { packager } from "@electron/packager";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
 const installToApplications = process.argv.includes("--install");
+const DEVELOPER_ID_PREFIX = "Developer ID Application:";
+
+/**
+ * macOS ties the "Gordian Safe Storage" Keychain item (cookie and password encryption) to the
+ * app's code signature. An ad-hoc signature changes on every build, so each rebuild made macOS
+ * ask again for Keychain access. A stable Developer ID keeps that grant across rebuilds.
+ */
+function resolveSigningIdentity() {
+  if (process.env.GORDIAN_SIGN_IDENTITY) {
+    return process.env.GORDIAN_SIGN_IDENTITY;
+  }
+  let listing = "";
+  try {
+    listing = execFileSync("security", ["find-identity", "-v", "-p", "codesigning"], { encoding: "utf8" });
+  } catch (err) {
+    console.warn("[package-mac] Cannot list signing identities:", err);
+    return undefined;
+  }
+  const match = listing.split("\n").map((line) => /"([^"]+)"/.exec(line)?.[1]).find((name) => name?.startsWith(DEVELOPER_ID_PREFIX));
+  return match;
+}
 
 async function main() {
   console.log("[package-mac] 1/4 Building TypeScript and Electron assets...");
@@ -50,6 +71,12 @@ async function main() {
     await readFile(path.join(repoRoot, "node_modules", "electron", "package.json"), "utf8")
   );
 
+  const signingIdentity = resolveSigningIdentity();
+  if (signingIdentity) {
+    console.log(`[package-mac] Signing with ${signingIdentity}`);
+  } else {
+    console.warn("[package-mac] No Developer ID found; the app stays ad-hoc signed and macOS will ask for Keychain access after each rebuild.");
+  }
   console.log(`[package-mac] 4/4 Packaging Gordian.app (Electron ${electronPkg.version}, darwin-${arch})...`);
   const appPaths = await packager({
     dir: stageDir,
@@ -64,6 +91,7 @@ async function main() {
     // Agents keep driving pages while the window is hidden or the screen is locked; App Nap would
     // otherwise throttle the whole app once it has no visible, focused window.
     extendInfo: { NSAppSleepDisabled: true },
+    ...(signingIdentity ? { osxSign: { identity: signingIdentity } } : {}),
     overwrite: true,
     asar: false,
     prune: false

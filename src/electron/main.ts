@@ -7,6 +7,7 @@ import { GordianControlServer } from "./control-server.js";
 import { registerInternalScheme } from "./internal-pages.js";
 import { applyLocalNetworkRuntimePolicy, applyLocalNetworkSwitches } from "./local-network.js";
 import { installAppMenu } from "./menu.js";
+import { installMainProcessErrorGuards } from "./process-guards.js";
 import { registerSettingsIpc } from "./settings-ipc.js";
 import type { DesktopStateRecord, TaskOwnership } from "./types.js";
 
@@ -54,6 +55,8 @@ function isAgentLaunch(argv: readonly string[]): boolean {
 }
 const launchedByAgent = isAgentLaunch(process.argv);
 const userDataDir = path.join(stateDir, "electron-data");
+
+installMainProcessErrorGuards(stateDir);
 
 app.setName("Gordian");
 app.setPath("userData", userDataDir);
