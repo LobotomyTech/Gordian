@@ -5,8 +5,10 @@ import {
   BrowserWindow,
   WebContentsView,
   app,
+  desktopCapturer,
   nativeTheme,
   session,
+  webContents,
   type Session,
   type WebContents
 } from "electron";
@@ -137,8 +139,13 @@ export class GordianBrowserEngine {
     this.approvalBroker = new ApprovalBroker(
       this.approvals,
       { contextFor: (lookup) => this.approvalContext(lookup) },
-      options.stateDir
+      options.stateDir,
+      {
+        webContentsFromFrame: (frame) => webContents.fromFrame(frame),
+        getScreenSources: () => desktopCapturer.getSources({ types: ["screen"] })
+      }
     );
+    this.approvalBroker.devices.attachApp(app);
     this.approvals.onChange(() => this.broadcastState());
     this.background = new BackgroundController(options.stateDir);
     // Background mode changes who answers prompts on plain tabs, so the file picker hook must follow.

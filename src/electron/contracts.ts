@@ -49,7 +49,7 @@ export interface PendingApproval {
 
 export interface ApprovalDecision {
   decision: "allow" | "deny";
-  /** dialog: prompt() text. */
+  /** dialog: prompt() text. device: the PIN when Bluetooth pairing asks for one. */
   promptText?: string;
   /** file-chooser: absolute paths to provide. */
   files?: string[];

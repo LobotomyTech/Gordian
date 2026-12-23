@@ -306,6 +306,20 @@ export class ApprovalCenter implements ApprovalCenterApi {
     }
   }
 
+  /**
+   * Replaces what a pending request shows, for sources whose options grow while it waits (a
+   * Bluetooth scan). Keeping the id lets a decision already in flight still land. False once settled.
+   */
+  updateDetail(id: string, detail: PendingApproval["detail"]): boolean {
+    const entry = this.pending.get(id);
+    if (!entry) {
+      return false;
+    }
+    entry.approval.detail = detail;
+    this.emitChange();
+    return true;
+  }
+
   waitFor(filter: ApprovalFilter, timeoutMs: number): Promise<PendingApproval> {
     const existing = [...this.pending.values()].find((entry) => matches(entry.approval, filter));
     if (existing) {
