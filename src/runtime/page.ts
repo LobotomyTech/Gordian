@@ -2609,12 +2609,15 @@ function buildSelectorLookupExpression(rawTarget: string): string {
       ${pickHelper}
       const q = ${JSON.stringify(query)};
       const exact = ${JSON.stringify(exact)};
+      const norm = (el) => (el.textContent || "").trim().replace(/\\s+/g, " ");
+      const contains = (el) => norm(el).toLowerCase().includes(q.toLowerCase());
       const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_ELEMENT);
       const matches = [];
       let node;
       while ((node = walker.nextNode())) {
-        const text = (node.textContent || "").trim().replace(/\\s+/g, " ");
-        if (exact ? text === q : (text.toLowerCase().includes(q.toLowerCase()) && node.children.length === 0)) {
+        // Substring mode wants the innermost element holding the text, which may also hold an
+        // icon (e.g. <div><i class="icon"></i>Download</div>), so "no child elements" is too strict.
+        if (exact ? norm(node) === q : contains(node) && ![...node.children].some(contains)) {
           matches.push(node);
         }
       }
