@@ -33,7 +33,9 @@ describe("CLI argument parsing", () => {
       ["fill", "only-one"],
       ["profile", "delete"],
       ["policy", "set", "download"],
-      ["url", "extra"]
+      ["url", "extra"],
+      ["check"],
+      ["uncheck", "a", "b"]
     ];
     for (const argv of cases) {
       assert.throws(() => parseCliInvocation(argv), CliUsageError, argv.join(" "));

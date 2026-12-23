@@ -24,6 +24,14 @@ import {
   type DialogInfo,
   type PageControlBridge
 } from "./page-bridge.js";
+import {
+  CHECK_POLL_MS,
+  CHECK_SETTLE_MS,
+  FILL_REJECT_FN,
+  READ_CHECK_STATE_FN,
+  SELECT_OPTIONS_FN,
+  type CheckState
+} from "./page-forms.js";
 import { DEFAULT_NAVIGATION_TIMEOUT_MS, resolveTimeoutMs, warn } from "./timeouts.js";
 
 export {
@@ -1215,6 +1223,10 @@ export class GordianPage {
 
   async fill(target: string, value: string): Promise<void> {
     const el = await this.resolveTarget(target);
+    const rejected = await this.callOnElement<string | null>(el, FILL_REJECT_FN);
+    if (typeof rejected === "string") {
+      throw new Error(`Cannot fill ${target}: ${rejected}`);
+    }
     await this.scrollElementAndAncestorsIntoView(el);
     await this.focusElement(el);
 
@@ -1301,42 +1313,74 @@ export class GordianPage {
       typeof item === "string" ? { value: item, label: item } : item
     );
 
-    const res = await this.sendToSession<{ result: { value?: string[] } }>(
-      el.cdpSessionId,
-      "Runtime.callFunctionOn",
-      {
-        objectId: el.objectId,
-        returnByValue: true,
-        functionDeclaration: `function(specs) {
-          const options = Array.from(this.options || []);
-          const selected = [];
-          for (const opt of options) {
-            opt.selected = false;
-          }
-          for (const spec of specs) {
-            let match = null;
-            if (typeof spec.index === "number") {
-              match = options[spec.index] || null;
-            } else {
-              match = options.find((o) =>
-                (spec.value !== undefined && o.value === spec.value) ||
-                (spec.label !== undefined && o.text.trim() === spec.label)
-              ) || null;
-            }
-            if (match) {
-              match.selected = true;
-              selected.push(match.value);
-            }
-          }
-          this.dispatchEvent(new Event("input", { bubbles: true }));
-          this.dispatchEvent(new Event("change", { bubbles: true }));
-          return selected;
-        }`,
-        arguments: [{ value: normalized }]
-      }
-    );
+    const res = await this.callOnElement<{ selected?: string[]; error?: string }>(el, SELECT_OPTIONS_FN, [
+      normalized
+    ]);
+    if (res?.error !== undefined || !res?.selected) {
+      throw new Error(`Cannot select in ${target}: ${res?.error ?? "the page returned no result"}`);
+    }
+    return res.selected;
+  }
 
-    return res.result.value ?? [];
+  /** Checks a checkbox, radio button or switch by clicking it; no-op when already checked. */
+  async check(target: string, options: ClickOptions = {}): Promise<void> {
+    await this.setChecked(target, true, options);
+  }
+
+  /** Unchecks a checkbox or switch by clicking it; no-op when already unchecked. */
+  async uncheck(target: string, options: ClickOptions = {}): Promise<void> {
+    await this.setChecked(target, false, options);
+  }
+
+  /**
+   * Clicks like a person would (so page handlers run), then confirms the state really changed;
+   * a page that cancels the click or re-renders the old state is reported, not ignored.
+   */
+  private async setChecked(target: string, desired: boolean, options: ClickOptions): Promise<void> {
+    const before = await this.readCheckState(target);
+    if (before.checked === desired) {
+      return;
+    }
+    if (!desired && before.kind === "radio") {
+      throw new Error(`Cannot uncheck ${target}: ${before.element} is a radio button; check another option in its group.`);
+    }
+    await this.click(target, options);
+    const deadline = Date.now() + CHECK_SETTLE_MS;
+    let after = await this.readCheckState(target);
+    while (after.checked !== desired && Date.now() < deadline) {
+      await this.waitForTimeout(CHECK_POLL_MS);
+      after = await this.readCheckState(target);
+    }
+    if (after.checked !== desired) {
+      const verb = desired ? "check" : "uncheck";
+      throw new Error(`Clicking ${target} did not ${verb} ${after.element}; it is still ${after.checked === "mixed" ? "partly checked" : desired ? "unchecked" : "checked"}.`);
+    }
+  }
+
+  private async readCheckState(target: string): Promise<CheckState> {
+    const el = await this.resolveTarget(target);
+    const state = await this.callOnElement<CheckState | { error: string }>(el, READ_CHECK_STATE_FN);
+    if (!state || "error" in state) {
+      throw new Error(`Cannot check or uncheck ${target}: ${state?.error ?? "the page returned no result"}`);
+    }
+    return state;
+  }
+
+  /** Runs an in-page function with the element as `this` and returns its JSON value. */
+  private async callOnElement<T>(el: ResolvedElement, fn: string, args: readonly unknown[] = []): Promise<T | undefined> {
+    const res = await this.sendToSession<{
+      result?: { value?: T };
+      exceptionDetails?: { text?: string; exception?: { description?: string } };
+    }>(el.cdpSessionId, "Runtime.callFunctionOn", {
+      objectId: el.objectId,
+      returnByValue: true,
+      functionDeclaration: fn,
+      arguments: args.map((value) => ({ value }))
+    });
+    if (res.exceptionDetails) {
+      throw new Error(res.exceptionDetails.exception?.description ?? res.exceptionDetails.text ?? "In-page call failed");
+    }
+    return res.result?.value;
   }
 
   async setInputFiles(target: string, files: string | readonly string[]): Promise<void> {

@@ -139,6 +139,14 @@ function browserTools(backend: GordianMcpBackend): ToolDefinition[] {
       await page.click(str(args, "target"));
       return `Clicked ${str(args, "target")}`;
     }),
+    pageTool(backend, "browser_check", "Check a checkbox, radio button or switch. Does nothing if it is already checked.", { target: targetProp }, ["target"], async (page, args) => {
+      await page.check(str(args, "target"));
+      return `Checked ${str(args, "target")}`;
+    }),
+    pageTool(backend, "browser_uncheck", "Uncheck a checkbox or switch. Does nothing if it is already unchecked.", { target: targetProp }, ["target"], async (page, args) => {
+      await page.uncheck(str(args, "target"));
+      return `Unchecked ${str(args, "target")}`;
+    }),
     pageTool(backend, "browser_fill", "Replace the value of an input, textarea or contenteditable element.", {
       target: targetProp,
       text: { type: "string", description: "New value." }

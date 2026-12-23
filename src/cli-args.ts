@@ -109,6 +109,8 @@ export const COMMANDS: Readonly<Record<string, CommandSpec>> = {
   ),
   click: page("gordian click <refOrSelector>", ONE_ARG),
   hover: page("gordian hover <refOrSelector>", ONE_ARG),
+  check: page("gordian check <refOrSelector>", ONE_ARG),
+  uncheck: page("gordian uncheck <refOrSelector>", ONE_ARG),
   fill: page("gordian fill <refOrSelector> <text>", [2, 2]),
   type: page("gordian type <refOrSelector> <text>", [2, 2]),
   select: page("gordian select <refOrSelector> <valueOrLabel>", [2, 2]),

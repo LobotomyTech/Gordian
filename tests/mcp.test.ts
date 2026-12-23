@@ -15,7 +15,7 @@ import { createGordianTools } from "../src/mcp/tools.js";
 const REQUEST_TIMEOUT_MS = 60_000;
 const MCP_MAIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/mcp/main.js");
 const EXPECTED_TOOLS = [
-  "browser_open", "browser_snapshot", "browser_click", "browser_fill", "browser_type", "browser_press",
+  "browser_open", "browser_snapshot", "browser_click", "browser_check", "browser_uncheck", "browser_fill", "browser_type", "browser_press",
   "browser_select", "browser_upload", "browser_wait_for", "browser_screenshot", "browser_eval", "tabs_list",
   "task_list", "task_finish", "task_handoff", "task_resume", "approvals_list", "approvals_resolve",
   "approvals_wait", "downloads_list", "profiles_list", "login_fill", "background_set"
@@ -159,7 +159,8 @@ describe("gordian-mcp over stdio (real browser)", () => {
       res.end(`<!doctype html><html><head><title>MCP Fixture</title></head><body>
         <label for="q">Query</label><input id="q" type="text" />
         <button id="go" onclick="document.getElementById('out').textContent = document.getElementById('q').value">Apply</button>
-        <div id="out">idle</div></body></html>`);
+        <div id="out">idle</div>
+        <input id="agree" type="checkbox" aria-label="Agree"><button id="plain">Plain</button></body></html>`);
     });
     await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", () => resolve()));
     const addr = httpServer.address();
@@ -209,6 +210,16 @@ describe("gordian-mcp over stdio (real browser)", () => {
     assert.equal((await tool("browser_click", { target: "#go" })).result?.isError, undefined);
     assert.match(textOf(await tool("browser_wait_for", { text: "mcp-ok", timeoutMs: 5000 })), /mcp-ok/);
     assert.equal(textOf(await tool("browser_eval", { expression: "document.getElementById('out').textContent" })), '"mcp-ok"');
+
+    const agreeRef = textOf(await tool("browser_snapshot")).match(/(@e\d+) \[checkbox "Agree"\]/)?.[1];
+    assert.ok(agreeRef);
+    assert.equal(textOf(await tool("browser_check", { target: agreeRef })), `Checked ${agreeRef}`);
+    assert.equal(textOf(await tool("browser_eval", { expression: "document.getElementById('agree').checked" })), "true");
+    assert.equal(textOf(await tool("browser_uncheck", { target: "#agree" })), "Unchecked #agree");
+    assert.equal(textOf(await tool("browser_eval", { expression: "document.getElementById('agree').checked" })), "false");
+    const wrong = await tool("browser_check", { target: "#plain" });
+    assert.equal(wrong.result?.isError, true);
+    assert.match(textOf(wrong), /is not a checkbox, radio button or switch/);
 
     const shot = await tool("browser_screenshot");
     const image = shot.result?.content?.[0];
