@@ -271,6 +271,56 @@ describe("Approvals: nothing blocks natively in agent TaskSpaces", () => {
     await task.finish();
   });
 
+  it("routes getDisplayMedia into an approval instead of a screen picker", async () => {
+    const { task, page, spaceId } = await openAgentPage("approvals-screen-share");
+    // getDisplayMedia needs a user gesture, so a real click starts it.
+    await page.evaluate(() => {
+      const button = document.createElement("button");
+      button.id = "share";
+      button.textContent = "share";
+      button.onclick = () => {
+        const win = window as unknown as { __share?: string };
+        win.__share = "waiting";
+        navigator.mediaDevices.getDisplayMedia({ video: true }).then(
+          () => (win.__share = "granted"),
+          (err: Error) => (win.__share = `rejected:${err.name}`)
+        );
+      };
+      document.body.appendChild(button);
+    });
+    const outcome = async () => {
+      const deadline = Date.now() + WAIT_MS;
+      let value = "waiting";
+      while (Date.now() < deadline && value === "waiting") {
+        value = await page.evaluate(() => (window as unknown as { __share?: string }).__share ?? "waiting");
+      }
+      return value;
+    };
+
+    await page.click("css=#share");
+    assert.match(await outcome(), /^rejected:/);
+    const history = await control<{ history: ResolvedApproval[] }>("GET", "/v1/approvals/history?limit=5");
+    const entry = history.body.history.find((h) => h.spaceId === spaceId && h.detail.permission === "display-capture");
+    assert.equal(entry?.resolvedBy, "policy", JSON.stringify(history.body));
+    assert.equal(entry?.decision, "deny");
+
+    await control("POST", "/v1/policy", { agent: { permission: "ask" } });
+    try {
+      await page.evaluate(() => ((window as unknown as { __share?: string }).__share = "waiting"));
+      await page.click("css=#share");
+      const approval = await waitApproval(spaceId, "permission");
+      assert.equal(approval.title, "Share your screen");
+      assert.equal(approval.detail.permission, "display-capture");
+      assert.equal((await resolveApproval(approval.id, { decision: "deny" })).status, 200);
+      assert.match(await outcome(), /^rejected:/);
+      const left = await control<{ approvals: PendingApproval[] }>("GET", `/v1/approvals?spaceId=${spaceId}`);
+      assert.deepEqual(left.body.approvals, [], "one screen-share request asks exactly once");
+    } finally {
+      await control("POST", "/v1/policy", { agent: { permission: "deny" } });
+    }
+    await task.finish();
+  });
+
   it("asks for basic-auth credentials and passes them to the site", async () => {
     const { task, page, spaceId } = await openAgentPage("approvals-basic-auth");
     await page.evaluate((url: string) => setTimeout(() => (location.href = url), 0), `${baseUrl}/basic`);
