@@ -223,6 +223,38 @@ select {
   background: var(--surface) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%235f6368' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m7 10 5 5 5-5'/%3E%3C/svg%3E") no-repeat right 10px center / 18px;
 }
 
+#source-profile {
+  width: 100%;
+  text-overflow: ellipsis;
+}
+
+.source-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px 24px;
+  padding-bottom: 14px;
+}
+
+#source-preview {
+  grid-column: 2;
+  overflow-wrap: anywhere;
+}
+
+#source-counts {
+  margin-top: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 850px) {
+  .source-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  #source-preview {
+    grid-column: 1;
+  }
+}
+
 .add-profile input {
   flex: 1;
   width: auto;

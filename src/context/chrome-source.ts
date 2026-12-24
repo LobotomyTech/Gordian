@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
+import { scanProfileExtensions } from "./profile-store.js";
 import os from "node:os";
 import path from "node:path";
 import type { ChromeSourceProfile } from "../electron/contracts.js";
@@ -111,16 +112,25 @@ export async function listChromeSourceProfiles(
       denied.push(browser);
       continue;
     }
-    const names = await readProfileDisplayNames(root);
+    const state = await readMetadata(path.join(root, "Local State"));
     for (const entry of entries) {
       if (!entry.isDirectory() || !PROFILE_DIR_PATTERN.test(entry.name)) {
         continue;
       }
+      const dir = path.join(root, entry.name);
+      const [prefs, bookmarks, extensions, visits] = await Promise.all([
+        readMetadata(path.join(dir, "Preferences")),
+        readMetadata(path.join(dir, "Bookmarks")),
+        scanProfileExtensions(dir),
+        countVisits(dir)
+      ]);
       found.push({
-        dir: path.join(root, entry.name),
-        directoryName: entry.name,
-        displayName: names.get(entry.name) ?? entry.name,
-        browser
+        dir, directoryName: entry.name, browser,
+        ...profileIdentity(entry.name, state?.profile?.info_cache?.[entry.name], prefs),
+        lastUsed: state?.profile?.last_used === entry.name,
+        ...(visits === undefined ? {} : { visits }),
+        ...(bookmarks ? { bookmarks: countBookmarkUrls(bookmarks) } : {}),
+        extensions: extensions.length
       });
     }
   }
@@ -131,7 +141,14 @@ export async function listChromeSourceProfiles(
     }
     console.warn(`[gordian] No permission to read browser data for: ${denied.join(", ")}`);
   }
-  return found;
+  // Prefer a populated profile even if Chrome just opened a new, empty one.
+  return found.sort((a, b) =>
+    (b.visits ?? 0) - (a.visits ?? 0) ||
+    (b.bookmarks ?? 0) - (a.bookmarks ?? 0) ||
+    b.extensions - a.extensions ||
+    Number(b.lastUsed) - Number(a.lastUsed) ||
+    Number(Boolean(b.email)) - Number(Boolean(a.email))
+  );
 }
 
 /** macOS privacy protection (or file permissions) blocks reading the browser's data folder. */
@@ -149,26 +166,68 @@ export function isPermissionError(err: unknown): boolean {
   return code === "EPERM" || code === "EACCES";
 }
 
-async function readProfileDisplayNames(root: string): Promise<Map<string, string>> {
-  const names = new Map<string, string>();
-  const localStatePath = path.join(root, "Local State");
-  if (!existsSync(localStatePath)) {
-    return names;
-  }
+interface ProfileDetails {
+  name?: string;
+  gaia_name?: string;
+  user_name?: string;
+  is_using_default_name?: boolean;
+}
+
+interface ChromeMetadata {
+  profile?: ProfileDetails & { info_cache?: Record<string, ProfileDetails>; last_used?: string };
+  account_info?: Array<{ email?: string; full_name?: string; gaia?: string; account_id?: string }>;
+  google?: { services?: { account_id?: string } };
+}
+
+async function readMetadata(file: string): Promise<ChromeMetadata | undefined> {
   try {
-    const parsed = JSON.parse(await readFile(localStatePath, "utf8")) as {
-      profile?: { info_cache?: Record<string, { name?: string }> };
-    };
-    for (const [dir, info] of Object.entries(parsed.profile?.info_cache ?? {})) {
-      if (info.name) {
-        names.set(dir, info.name);
-      }
-    }
+    return JSON.parse(await readFile(file, "utf8")) as ChromeMetadata;
   } catch (err) {
-    // A corrupt Local State only costs us friendly names; directory names still work.
-    console.warn(`[gordian] Unreadable ${localStatePath}: ${(err as Error).message}`);
+    // JSON parse errors can include snippets of personal data.
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return {};
+    console.warn(`[gordian] Couldn't read profile metadata from ${path.basename(file)}.`);
+    return undefined;
   }
-  return names;
+}
+
+function label(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function profileIdentity(directory: string, cached?: ProfileDetails, prefs?: ChromeMetadata) {
+  const profile = prefs?.profile;
+  const accounts = Array.isArray(prefs?.account_info) ? prefs.account_info : [];
+  const primary = label(cached?.user_name) || label(profile?.user_name);
+  // Never borrow a name from an unrelated secondary Google account.
+  const accountId = label(prefs?.google?.services?.account_id);
+  const account = primary
+    ? accounts.find((a) => label(a?.email).toLowerCase() === primary.toLowerCase())
+    : accountId
+      ? accounts.find((a) => a?.gaia === accountId || a?.account_id === accountId)
+      : accounts.length === 1 ? accounts[0] : undefined;
+  const address = primary || label(account?.email);
+  const email = /^[^@\s]+@[^@\s]+$/.test(address) ? address : "";
+  const localName = label(cached?.name);
+  const name = (localName !== directory && localName) || label(profile?.name) || localName;
+  const gaia = label(cached?.gaia_name) || label(profile?.gaia_name) || label(account?.full_name);
+  const generic = !name || name === directory || cached?.is_using_default_name || /^(Person|Profile) \d+$/i.test(name);
+  const displayName = (generic && (gaia || email.split("@")[0])) || name || directory;
+  return { displayName, ...(email ? { email } : {}) };
+}
+
+/** Chrome can hold an exclusive lock while open. Use the same snapshot as the importer. */
+async function countVisits(dir: string): Promise<number | undefined> {
+  const file = path.join(dir, "History");
+  if (!existsSync(file)) return 0;
+  try {
+    return await withSqliteSnapshot(file, (db) => {
+      const visits = db.prepare("SELECT count(*) AS count FROM visits").get();
+      return Number(visits?.count);
+    });
+  } catch {
+    // A damaged database must not prevent importing the other categories.
+    return undefined;
+  }
 }
 
 /**
@@ -273,7 +332,7 @@ export function countBookmarkUrls(bookmarks: unknown): number {
     }
     const typed = node as { type?: string; children?: unknown[] };
     const own = typed.type === "url" ? 1 : 0;
-    return own + (typed.children ?? []).reduce<number>((sum, child) => sum + visit(child), 0);
+    return own + (Array.isArray(typed.children) ? typed.children.reduce<number>((sum, child) => sum + visit(child), 0) : 0);
   };
   const roots = (bookmarks as { roots?: Record<string, unknown> } | null)?.roots ?? {};
   return Object.values(roots).reduce<number>((sum, root) => sum + visit(root), 0);

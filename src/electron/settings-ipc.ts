@@ -226,12 +226,7 @@ export function registerSettingsIpc(host: SettingsHost, accessGuide?: AccessGuid
   });
   handle("import-sources", SETTINGS_ONLY, async () => {
     try {
-      const sources = (await host.importer.listSourceProfiles()).map((s) => ({
-        dir: s.dir,
-        directoryName: s.directoryName,
-        displayName: s.displayName,
-        browser: s.browser
-      }));
+      const sources = await host.importer.listSourceProfiles();
       return { sources, accessDenied: false };
     } catch (err) {
       // macOS privacy protection, not a missing Chrome: the page explains how to allow access.
