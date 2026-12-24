@@ -48,7 +48,7 @@ export const COMMANDS: Readonly<Record<string, CommandSpec>> = {
     usage: [
       "gordian profile list | create <name> [--switch] | switch <id> | delete <id>",
       "gordian profile discover | sources",
-      "gordian profile import --source <dir|name> [--to <id> | --new <name>] [--items cookies,extensions,passwords,bookmarks]",
+      "gordian profile import --source <dir|name> [--to <id> | --new <name>] [--items cookies,extensions,passwords,bookmarks,history]",
       "gordian profile import --name <id> [--from chrome] [--source-dir <dir>] [--decrypt-cookies] [--safe-storage-password-env <VAR>]",
       "gordian profile logins <id> [--origin <origin>]"
     ],

@@ -107,6 +107,11 @@ export function installAppMenu(engine: GordianBrowserEngine): void {
         },
         { type: "separator" },
         {
+          label: "Imported History",
+          accelerator: "CmdOrCtrl+Y",
+          click: () => void openSettingsPage(engine, "history").catch(reportActionError("open history"))
+        },
+        {
           label: "Previous Tab",
           accelerator: "CmdOrCtrl+Shift+[",
           click: () => engine.cycleActiveTab(-1)

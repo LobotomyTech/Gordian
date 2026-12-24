@@ -14,6 +14,7 @@ const PROFILE_PALETTE = [
   "#4ADE80"
 ] as const;
 
+export const MAX_PROFILE_ID_LENGTH = 48;
 export const DEFAULT_PROFILE_ID = "default";
 
 interface PersistedProfilesFile {
@@ -30,7 +31,7 @@ export function sanitizeProfileId(raw: string): string {
   if (!cleaned) {
     throw new Error(`Invalid profile id: "${raw}"`);
   }
-  return cleaned.slice(0, 48);
+  return cleaned.slice(0, MAX_PROFILE_ID_LENGTH);
 }
 
 export function getProfilePartition(profileId: string): string {

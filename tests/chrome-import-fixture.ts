@@ -116,6 +116,19 @@ export async function createChromeFixture(
     path.join(root, "Local State"),
     JSON.stringify({ profile: { info_cache: { [FIXTURE.profileDirName]: { name: FIXTURE.displayName } } } })
   );
+  const history = new DatabaseSync(path.join(profileDir, "History"));
+  try {
+    history.exec(`
+      CREATE TABLE urls(id INTEGER PRIMARY KEY, url TEXT, title TEXT, last_visit_time INTEGER);
+      CREATE TABLE visits(url INTEGER, visit_time INTEGER);
+      INSERT INTO urls VALUES (1, 'https://example.test/archive', 'Archive', 13344473600000000),
+                              (2, 'javascript:alert(1)', 'Unsafe', 13344473600000000),
+                              (3, 'https://news.example/', 'News', 13344473600000001);
+      INSERT INTO visits VALUES (1, 13344473600000000), (1, 13344473599000000);
+    `);
+  } finally {
+    history.close();
+  }
   writeCookies(path.join(profileDir, "Network", "Cookies"), key);
   writeLogins(path.join(profileDir, "Login Data"), key, origin);
   await writeFile(path.join(profileDir, "Bookmarks"), JSON.stringify(BOOKMARKS));

@@ -1,7 +1,7 @@
 "use strict";
 
 const api = window.gordianSettings;
-const ROUTES = ["profiles", "import", "automation", "approvals"];
+const ROUTES = ["profiles", "import", "history", "automation", "approvals"];
 const DEFAULT_ROUTE = "profiles";
 const REFRESH_INTERVAL_MS = 3000;
 const NEW_PROFILE_VALUE = "__new__";
@@ -92,6 +92,7 @@ function showRoute() {
     section.hidden = section.dataset.section !== route;
   }
   if (route === "import") void loadSources();
+  if (route === "history") void loadHistory();
 }
 
 document.querySelector("nav").addEventListener("click", (event) => {
@@ -165,6 +166,7 @@ function sourceLabel(source) {
   return `${BROWSER_NAMES[source.browser] ?? "Chrome"} — ${source.directoryName} (${source.displayName})`;
 }
 
+let importing = false;
 let importAccessDenied = false;
 let accessGuideOffered = false;
 
@@ -204,8 +206,10 @@ async function loadSources() {
     ? sources.map((s) => el("option", { value: s.dir }, sourceLabel(s)))
     : [el("option", { value: "" }, accessDenied ? "Chrome data not available" : "No Chrome profiles found")]));
   select.disabled = sources.length === 0;
-  const preferred = sources.find((s) => s.dir === previous) ?? sources[sources.length - 1];
-  if (preferred) select.value = preferred.dir;
+  if (sources.length > 1) {
+    select.prepend(el("option", { value: "", disabled: "" }, "Choose a profile"));
+    select.value = sources.some((s) => s.dir === previous) ? previous : "";
+  }
   syncImportForm();
 }
 
@@ -228,11 +232,12 @@ function syncImportForm() {
     nameInput.value = sources.find((s) => s.dir === $("#source-profile").value)?.displayName ?? "";
   }
   const anyItem = [...document.querySelectorAll('input[name="item"]')].some((c) => c.checked);
-  $("#import-button").disabled = sources.length === 0 || !anyItem || (isNew && !nameInput.value.trim());
+  $("#import-button").disabled = importing || !$("#source-profile").value || !anyItem || (isNew && !nameInput.value.trim());
 }
 
 function describeReport(report) {
   const lines = [];
+  if (report.history) lines.push(`${report.history.imported.toLocaleString()} new history entries`);
   if (report.cookies) lines.push(`${report.cookies.imported.toLocaleString()} cookies from ${report.cookies.domains.toLocaleString()} sites`);
   if (report.extensions) lines.push(`${report.extensions.loaded.length} extensions`);
   if (report.passwords) lines.push(`${report.passwords.imported.toLocaleString()} saved passwords`);
@@ -242,7 +247,16 @@ function describeReport(report) {
   return el("div", {},
     el("div", {}, lines.length ? `Imported into ${profile}: ${lines.join(", ")}.` : `Nothing new was imported into ${profile}.`),
     skipped ? el("div", { class: "secondary" }, `${skipped.toLocaleString()} items were skipped.`) : null,
-    report.warnings.length ? el("ul", { class: "secondary" }, report.warnings.map((w) => el("li", {}, w))) : null);
+    report.warnings.length ? el("ul", { class: "secondary" }, report.warnings.map((w) => el("li", {}, w))) : null,
+    state?.activeProfileId !== report.targetProfileId ? button(`Open ${profile}`, "tonal", () => void openImportedProfile(report)) : null);
+}
+
+async function openImportedProfile(report) {
+  try {
+    await api.switchProfile(report.targetProfileId);
+  } catch {
+    $("#import-result").append(el("div", {}, "Couldn't switch profiles. Open the imported profile from Profiles."));
+  }
 }
 
 async function runImport() {
@@ -252,6 +266,8 @@ async function runImport() {
     items: [...document.querySelectorAll('input[name="item"]:checked')].map((c) => c.value),
     ...(target === NEW_PROFILE_VALUE ? { newProfileName: $("#new-target-name").value.trim() } : { targetProfileId: target })
   };
+  const switchAfter = $("#switch-on-import").checked;
+  importing = true;
   const buttonEl = $("#import-button");
   const result = $("#import-result");
   buttonEl.disabled = true;
@@ -262,10 +278,16 @@ async function runImport() {
     const report = await api.importFromChrome(request);
     await refresh();
     result.replaceChildren(describeReport(report));
+    if (switchAfter && report.targetProfileId !== state?.activeProfileId &&
+        (!request.items.includes("cookies") || report.cookies?.imported > 0) &&
+        (!request.items.includes("history") || report.history)) {
+      await openImportedProfile(report);
+    }
   } catch (err) {
     console.error("Import failed", err);
     result.replaceChildren("Import didn't finish. Close Chrome and try again.");
   } finally {
+    importing = false;
     buttonEl.textContent = "Import Data";
     syncImportForm();
   }
@@ -276,6 +298,51 @@ $("#target-profile").addEventListener("change", syncImportForm);
 $("#new-target-name").addEventListener("input", syncImportForm);
 for (const box of document.querySelectorAll('input[name="item"]')) box.addEventListener("change", syncImportForm);
 $("#import-button").addEventListener("click", () => void runImport());
+
+/* ---------------- Imported history ---------------- */
+
+let historyRequest = 0;
+let historyTimer;
+const HISTORY_SEARCH_DELAY_MS = 180;
+
+async function loadHistory(append = false) {
+  const request = ++historyRequest;
+  const list = $("#chrome-visits");
+  const more = $("#more-visits");
+  more.hidden = true;
+  if (!append) list.replaceChildren();
+  try {
+    const page = await api.chromeHistory($("#history-query").value.trim(), list.childElementCount);
+    if (request !== historyRequest) return;
+    for (const visit of page.visits) {
+      const site = new URL(visit.url).hostname;
+      const when = new Date(visit.visitedAt).toLocaleString();
+      list.append(el("li", { class: "item" },
+        el("div", { class: "item-text" }, el("div", {}, visit.title || site),
+          el("div", { class: "secondary" }, `${site} · ${when}`)),
+        button("Open", "text", async () => {
+          try {
+            await api.navigate(visit.url);
+          } catch {
+            list.prepend(el("li", { class: "message" }, "Couldn't open this address."));
+          }
+        })));
+    }
+    if (!list.childElementCount) list.append(el("li", { class: "empty" },
+      $("#history-query").value.trim() ? "No matching visits." : "No history imported in this profile."));
+    more.hidden = !page.hasMore;
+  } catch {
+    if (request === historyRequest) list.replaceChildren(el("li", { class: "empty" }, "Couldn't load history."));
+  }
+}
+
+$("#history-query").addEventListener("input", () => {
+  ++historyRequest;
+  $("#more-visits").hidden = true;
+  clearTimeout(historyTimer);
+  historyTimer = setTimeout(() => void loadHistory(), HISTORY_SEARCH_DELAY_MS);
+});
+$("#more-visits").addEventListener("click", () => void loadHistory(true));
 
 /* ---------------- Automation ---------------- */
 

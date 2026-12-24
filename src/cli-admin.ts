@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { CliUsageError, optList, optString, type CliInvocation } from "./cli-args.js";
 import { loadCliStore } from "./cli-state.js";
 import { ControlApiError, type GordianDaemon } from "./daemon/daemon.js";
+import { IMPORT_ITEMS } from "./electron/contracts.js";
 import type {
   ApprovalDecision,
   ApprovalKind,
@@ -12,7 +13,6 @@ import type {
   ApprovalPolicyAction,
   BackgroundSettings,
   ChromeSourceProfile,
-  ImportItem,
   ImportRequest
 } from "./electron/contracts.js";
 import type { BrowserStateSnapshot, TaskSpaceInfo } from "./electron/types.js";
@@ -31,7 +31,7 @@ const APPROVAL_KINDS: readonly ApprovalKind[] = [
   "client-certificate"
 ];
 const POLICY_ACTIONS: readonly ApprovalPolicyAction[] = ["ask", "allow", "deny"];
-const IMPORT_ITEMS: readonly ImportItem[] = ["cookies", "extensions", "passwords", "bookmarks"];
+const IMPORT_TIMEOUT_MS = 180_000;
 const DEFAULT_APPROVAL_WAIT_MS = 30_000;
 const HTTP_REQUEST_TIMEOUT = 408;
 const HTTP_CONFLICT = 409;
@@ -168,7 +168,7 @@ async function runProfileImport(inv: CliInvocation, daemon: GordianDaemon): Prom
     ...(to !== undefined ? { targetProfileId: to } : {}),
     ...(newName !== undefined ? { newProfileName: newName } : {})
   };
-  print(await daemon.controlRequest("POST", "/v1/import", request));
+  print(await daemon.controlRequest("POST", "/v1/import", request, { timeoutMs: IMPORT_TIMEOUT_MS }));
   return 0;
 }
 
