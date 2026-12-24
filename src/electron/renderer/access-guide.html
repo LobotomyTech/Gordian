@@ -10,27 +10,28 @@
   </head>
   <body>
     <main id="guide" data-access="denied">
-      <h1 id="title">Allow Gordian to read your Chrome data</h1>
-      <p id="lead" class="secondary">
-        To import sign-ins, extensions and bookmarks from Chrome, turn on Gordian in Full Disk Access.
-      </p>
-      <ol id="steps" class="steps">
-        <li>
-          <span>Drag Gordian into the list in System Settings.</span>
-          <div id="drag-source" class="drag-source" draggable="true" title="Drag into the Full Disk Access list">
-            <img id="app-icon" alt="" width="40" height="40" />
-            <span>Gordian</span>
-          </div>
-        </li>
-        <li><span>Turn on the switch next to Gordian.</span></li>
-      </ol>
-      <p id="status" class="status" role="status" hidden></p>
-      <div id="actions" class="actions">
-        <button id="not-now" class="btn text" type="button">Not Now</button>
-        <span class="spacer"></span>
-        <button id="check" class="btn outline" type="button">Check Again</button>
-        <button id="primary" class="btn primary" type="button">Open System Settings</button>
-      </div>
+      <section class="body">
+        <h1 id="title">Allow Gordian to read your Chrome data</h1>
+        <p id="lead" class="lead">To import sign-ins, extensions and bookmarks, turn on Gordian in Full Disk Access.</p>
+        <div id="drag-source" class="drop-zone" draggable="true" title="Drag into the Full Disk Access list">
+          <img id="app-icon" alt="" width="64" height="64" />
+          <span class="app-name">Gordian</span>
+          <span class="hint">Drag this icon</span>
+        </div>
+        <ol id="steps" class="steps">
+          <li><span class="num">1</span><span>Drag Gordian into the list in System Settings.</span></li>
+          <li><span class="num">2</span><span>Turn on the switch next to Gordian.</span></li>
+        </ol>
+      </section>
+      <footer class="footer">
+        <p id="status" class="status" role="status">
+          <span class="spinner" aria-hidden="true"></span><span id="status-text">Waiting for permission…</span>
+        </p>
+        <div class="actions">
+          <button id="not-now" class="btn" type="button">Not Now</button>
+          <button id="primary" class="btn primary" type="button">Open Settings</button>
+        </div>
+      </footer>
     </main>
     <script src="access-guide.js"></script>
   </body>

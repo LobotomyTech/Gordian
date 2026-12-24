@@ -6,17 +6,17 @@ const $ = (id) => document.getElementById(id);
 const COPY = {
   denied: {
     title: "Allow Gordian to read your Chrome data",
-    lead: "To import sign-ins, extensions and bookmarks from Chrome, turn on Gordian in Full Disk Access.",
-    primary: "Open System Settings"
+    lead: "To import sign-ins, extensions and bookmarks, turn on Gordian in Full Disk Access.",
+    status: "Waiting for permission…",
+    primary: "Open Settings"
   },
   granted: {
     title: "Gordian can read your Chrome data",
     lead: "You can now import from Chrome in Settings.",
+    status: "Access allowed",
     primary: "Done"
   }
 };
-const STILL_DENIED =
-  "Gordian still can't read your Chrome data. If Gordian is already on in the list, quit Gordian and open it again.";
 
 let access = "denied";
 
@@ -25,17 +25,15 @@ function reportHeight() {
   void api.resize(main.getBoundingClientRect().height).catch((err) => console.error("Cannot resize the guide", err));
 }
 
-function render(next, { showStatus = false } = {}) {
+function render(next) {
   // "absent" (Chrome not installed) needs no setting either, so it reads as done.
   access = next === "denied" ? "denied" : "granted";
   const copy = COPY[access];
   $("guide").dataset.access = access;
   $("title").textContent = copy.title;
   $("lead").textContent = copy.lead;
+  $("status-text").textContent = copy.status;
   $("primary").textContent = copy.primary;
-  const status = $("status");
-  status.hidden = !(showStatus && access === "denied");
-  status.textContent = status.hidden ? "" : STILL_DENIED;
   reportHeight();
 }
 
@@ -55,11 +53,6 @@ $("drag-source").addEventListener("dragstart", (event) => {
 
 $("primary").addEventListener("click", () => {
   void run(() => (access === "granted" ? api.close() : api.openSettings()), "Primary action");
-});
-
-$("check").addEventListener("click", async () => {
-  const next = await run(() => api.check(), "Check");
-  if (next) render(next, { showStatus: true });
 });
 
 $("not-now").addEventListener("click", () => void run(() => api.notNow(), "Not now"));

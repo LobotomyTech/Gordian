@@ -9,7 +9,6 @@ const invoke = (name, ...args) => ipcRenderer.invoke(`${PREFIX}${name}`, ...args
 contextBridge.exposeInMainWorld("gordianAccessGuide", {
   info: () => invoke("info"),
   openSettings: () => invoke("open-settings"),
-  check: () => invoke("check"),
   notNow: () => invoke("not-now"),
   close: () => invoke("close"),
   resize: (height) => invoke("resize", height),

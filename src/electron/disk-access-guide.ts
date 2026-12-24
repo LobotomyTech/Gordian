@@ -27,7 +27,9 @@ const CHANNEL_PREFIX = "gordian-access-guide:";
 const ACCESS_CHANGED_CHANNEL = `${CHANNEL_PREFIX}access-changed`;
 const GUIDE_FILE = "access-guide.html";
 const GUIDE_PRELOAD_FILE = "access-guide-preload.cjs";
-const GUIDE_WIDTH = 420;
+/** Copied next to the preloads at build time from assets/, so dev and packaged builds show the same icon. */
+const APP_ICON_FILE = "Gordian.icns";
+const GUIDE_WIDTH = 440;
 const GUIDE_INITIAL_HEIGHT = 320;
 const GUIDE_MIN_HEIGHT = 120;
 const GUIDE_MAX_HEIGHT = 560;
@@ -35,10 +37,12 @@ const GUIDE_MAX_HEIGHT = 560;
 const SCREEN_MARGIN = 32;
 /** Re-check while the guide is open, so turning the switch on is noticed without a click. */
 const POLL_INTERVAL_MS = 2_000;
+/** Long enough to read "Access allowed" before the panel closes itself. */
+const GRANTED_CLOSE_DELAY_MS = 1_600;
 const ICON_PREVIEW_SIZE = 128;
 const DRAG_ICON_SIZE = 64;
 const BACKGROUND_LIGHT = "#ffffff";
-const BACKGROUND_DARK = "#202124";
+const BACKGROUND_DARK = "#292a2d";
 
 export interface DiskAccessGuideOptions {
   stateDir: string;
@@ -58,10 +62,19 @@ export class DiskAccessGuide implements AccessGuideApi {
   private window: BrowserWindow | undefined;
   private poll: NodeJS.Timeout | undefined;
   private dragIcon: NativeImage | undefined;
+  private closeTimer: NodeJS.Timeout | undefined;
   private ipcRegistered = false;
   private readonly bundlePath = appBundlePath(process.execPath) ?? process.execPath;
+  private readonly iconPath: string;
+  private readonly onThemeUpdated = (): void => {
+    if (this.isOpen()) {
+      this.window!.setBackgroundColor(guideBackground());
+    }
+  };
 
-  constructor(private readonly options: DiskAccessGuideOptions) {}
+  constructor(private readonly options: DiskAccessGuideOptions) {
+    this.iconPath = path.join(path.dirname(options.preloadPath), APP_ICON_FILE);
+  }
 
   async status(): Promise<AccessGuideStatus> {
     return { chromeData: await this.check(), guideOpen: this.isOpen() };
@@ -114,6 +127,7 @@ export class DiskAccessGuide implements AccessGuideApi {
       y: area.y + Math.round((area.height - GUIDE_INITIAL_HEIGHT) / 2),
       useContentSize: true,
       type: "panel",
+      frame: false,
       show: false,
       resizable: false,
       minimizable: false,
@@ -122,7 +136,7 @@ export class DiskAccessGuide implements AccessGuideApi {
       alwaysOnTop: true,
       acceptFirstMouse: true,
       title: "Gordian",
-      backgroundColor: nativeTheme.shouldUseDarkColors ? BACKGROUND_DARK : BACKGROUND_LIGHT,
+      backgroundColor: guideBackground(),
       webPreferences: {
         preload: path.join(path.dirname(this.options.preloadPath), GUIDE_PRELOAD_FILE),
         contextIsolation: true,
@@ -136,20 +150,27 @@ export class DiskAccessGuide implements AccessGuideApi {
     win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
     win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     win.webContents.on("will-navigate", (event) => event.preventDefault());
-    win.on("closed", () => this.stopPolling());
+    nativeTheme.on("updated", this.onThemeUpdated);
+    win.on("closed", () => {
+      this.stopPolling();
+      this.cancelAutoClose();
+      nativeTheme.off("updated", this.onThemeUpdated);
+    });
     this.dragIcon = await this.loadIcon(DRAG_ICON_SIZE);
     await win.loadFile(path.join(this.options.rendererDir, GUIDE_FILE));
     win.showInactive();
   }
 
-  /** The Finder icon of the bundle, i.e. exactly what the person will see in the settings list. */
+  /** Gordian's app icon, i.e. what the person will see in the settings list once it is added. */
   private async loadIcon(size: number): Promise<NativeImage> {
-    try {
-      return await nativeImage.createThumbnailFromPath(this.bundlePath, { width: size, height: size });
-    } catch (err) {
-      console.warn(`[access-guide] Cannot load the icon of ${this.bundlePath}:`, err);
-      return nativeImage.createEmpty();
+    for (const source of [this.iconPath, this.bundlePath]) {
+      try {
+        return await nativeImage.createThumbnailFromPath(source, { width: size, height: size });
+      } catch (err) {
+        console.warn(`[access-guide] Cannot load an icon from ${source}:`, err);
+      }
     }
+    return nativeImage.createEmpty();
   }
 
   private startPolling(): void {
@@ -172,17 +193,28 @@ export class DiskAccessGuide implements AccessGuideApi {
       console.warn("[access-guide] Cannot check access to Chrome data:", err);
       return "denied";
     }
-    if (access !== "denied") {
-      this.stopPolling();
+    if (!this.isOpen()) {
+      return access;
     }
-    if (this.isOpen()) {
-      this.window!.webContents.send(ACCESS_CHANGED_CHANNEL, access);
+    this.window!.webContents.send(ACCESS_CHANGED_CHANNEL, access);
+    if (access !== "denied") {
+      // Nothing left to do: show the confirmation briefly, then get out of the way.
+      this.stopPolling();
+      this.closeTimer = setTimeout(() => this.close(), GRANTED_CLOSE_DELAY_MS);
     }
     return access;
   }
 
+  private cancelAutoClose(): void {
+    if (this.closeTimer) {
+      clearTimeout(this.closeTimer);
+      this.closeTimer = undefined;
+    }
+  }
+
   private close(): void {
     this.stopPolling();
+    this.cancelAutoClose();
     if (this.isOpen()) {
       this.window!.close();
     }
@@ -198,7 +230,6 @@ export class DiskAccessGuide implements AccessGuideApi {
       iconDataUrl: (await this.loadIcon(ICON_PREVIEW_SIZE)).toDataURL()
     }));
     this.handle("open-settings", () => this.openSystemSettings());
-    this.handle("check", () => this.refresh());
     this.handle("not-now", async () => {
       await markAccessGuideDismissed(this.options.stateDir);
       this.close();
@@ -234,6 +265,10 @@ export class DiskAccessGuide implements AccessGuideApi {
     const clamped = Math.min(GUIDE_MAX_HEIGHT, Math.max(GUIDE_MIN_HEIGHT, Math.ceil(height)));
     this.window!.setContentSize(GUIDE_WIDTH, clamped);
   }
+}
+
+function guideBackground(): string {
+  return nativeTheme.shouldUseDarkColors ? BACKGROUND_DARK : BACKGROUND_LIGHT;
 }
 
 /** At launch, offers the guide to a person who opened Gordian and cannot import yet. */
