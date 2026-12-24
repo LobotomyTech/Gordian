@@ -34,6 +34,7 @@ const POLICY_ACTIONS: readonly ApprovalPolicyAction[] = ["ask", "allow", "deny"]
 const IMPORT_ITEMS: readonly ImportItem[] = ["cookies", "extensions", "passwords", "bookmarks"];
 const DEFAULT_APPROVAL_WAIT_MS = 30_000;
 const HTTP_REQUEST_TIMEOUT = 408;
+const HTTP_CONFLICT = 409;
 
 const print = (value: unknown): void => console.log(JSON.stringify(value, null, 2));
 
@@ -213,6 +214,25 @@ async function runBackground(inv: CliInvocation, daemon: GordianDaemon): Promise
   return 0;
 }
 
+/** `guide` shows the person a panel that walks them through Full Disk Access; it needs a window. */
+async function runAccess(inv: CliInvocation, daemon: GordianDaemon): Promise<number> {
+  const [sub] = inv.positionals;
+  if (sub === "guide") {
+    try {
+      print(await daemon.controlRequest("POST", "/v1/permissions/guide"));
+    } catch (err) {
+      if (err instanceof ControlApiError && err.status === HTTP_CONFLICT) {
+        console.error(`gordian: ${err.message}`);
+        return 1;
+      }
+      throw err;
+    }
+    return 0;
+  }
+  print(await daemon.controlRequest("GET", "/v1/permissions"));
+  return 0;
+}
+
 /** Runs the stdio MCP server built next to this CLI, wiring stdio straight through. */
 export async function runMcp(inv: CliInvocation, stateDir: string): Promise<number> {
   const entry = path.join(path.dirname(fileURLToPath(import.meta.url)), "mcp", "main.js");
@@ -254,6 +274,8 @@ export async function runAdminCommand(
     }
     case "background":
       return runBackground(inv, daemon);
+    case "access":
+      return runAccess(inv, daemon);
     default:
       return undefined;
   }

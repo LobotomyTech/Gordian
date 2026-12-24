@@ -3,6 +3,7 @@ import type { AddressInfo } from "node:net";
 import { handleApprovalRoute } from "./approval-routes.js";
 import type { GordianBrowserEngine } from "./browser-engine.js";
 import type { ImportRequest } from "./contracts.js";
+import { checkChromeDataAccess, type AccessGuideApi } from "./disk-access.js";
 import { ImportServiceError } from "./import-service.js";
 import { DEFAULT_PROFILE_ID } from "./profile-manager.js";
 import type { CreateTabParams, CreateTaskSpaceParams, TaskOwnership } from "./types.js";
@@ -14,6 +15,8 @@ export interface ControlServerOptions {
   stateDir: string;
   cdpPort: number;
   webSocketDebuggerUrl: string;
+  /** Full Disk Access guide; absent in setups without a window. */
+  accessGuide?: AccessGuideApi;
   onQuitRequested: () => void;
 }
 
@@ -303,6 +306,21 @@ export class GordianControlServer {
           sendJson(res, 200, { ok: true });
           return;
         }
+      }
+
+      /* ---- access guide: Full Disk Access needed to import from Chrome ---- */
+      if (method === "GET" && pathname === "/v1/permissions") {
+        const guide = this.options.accessGuide;
+        sendJson(res, 200, guide ? await guide.status() : { chromeData: await checkChromeDataAccess(), guideOpen: false });
+        return;
+      }
+      if (method === "POST" && pathname === "/v1/permissions/guide") {
+        const result = this.options.accessGuide
+          ? await this.options.accessGuide.open()
+          : { opened: false, reason: "This Gordian build has no setup guide." };
+        const ok = result.opened || result.alreadyAllowed === true;
+        sendJson(res, ok ? 200 : 409, ok ? result : { ...result, error: result.reason });
+        return;
       }
 
       /* ---- mcp-background: background mode + window visibility ---- */

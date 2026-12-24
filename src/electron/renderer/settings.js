@@ -165,6 +165,17 @@ function sourceLabel(source) {
   return `${BROWSER_NAMES[source.browser] ?? "Chrome"} — ${source.directoryName} (${source.displayName})`;
 }
 
+let importAccessDenied = false;
+let accessGuideOffered = false;
+
+async function openAccessGuide() {
+  try {
+    await api.openAccessGuide();
+  } catch (err) {
+    console.error("Failed to open the Full Disk Access guide", err);
+  }
+}
+
 async function loadSources() {
   let accessDenied = false;
   try {
@@ -175,8 +186,17 @@ async function loadSources() {
   }
   const result = $("#import-result");
   result.hidden = !accessDenied;
+  importAccessDenied = accessDenied;
   if (accessDenied) {
-    result.replaceChildren("To import, allow Gordian to read your Chrome data: open System Settings > Privacy & Security > Full Disk Access, turn on Gordian, then reopen this page.");
+    result.replaceChildren(
+      el("div", {}, "To import, Gordian needs Full Disk Access to read your Chrome data."),
+      el("button", { class: "btn tonal", type: "button", onclick: () => void openAccessGuide() }, "Allow Access…")
+    );
+    // Shown once per visit; the button reopens it.
+    if (!accessGuideOffered) {
+      accessGuideOffered = true;
+      void openAccessGuide();
+    }
   }
   const select = $("#source-profile");
   const previous = select.value;
@@ -331,6 +351,8 @@ async function refresh() {
   renderTargetOptions();
   renderAutomation();
   renderApprovals();
+  // Picks up Full Disk Access as soon as it is turned on, without reopening the page.
+  if (importAccessDenied && currentRoute() === "import") void loadSources();
 }
 
 api.onChange(() => void refresh());

@@ -170,6 +170,10 @@ export const COMMANDS: Readonly<Record<string, CommandSpec>> = {
     options: { username: STR },
     subcommands: { fill: NO_ARGS }
   },
+  access: {
+    usage: ["gordian access status | guide   (Full Disk Access needed to import from Chrome)"],
+    subcommands: { status: NO_ARGS, guide: NO_ARGS }
+  },
   background: {
     usage: ["gordian background on|off|status"],
     subcommands: { on: NO_ARGS, off: NO_ARGS, status: NO_ARGS }

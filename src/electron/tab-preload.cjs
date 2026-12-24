@@ -22,6 +22,7 @@ if (window.location.protocol === INTERNAL_PROTOCOL) {
     deleteProfile: (profileId) => call("profile-delete", profileId),
 
     listImportSources: () => call("import-sources"),
+    openAccessGuide: () => call("access-guide-open"),
     importFromChrome: (request) => call("import-run", request),
 
     setBackground: (patch) => call("background-set", patch),

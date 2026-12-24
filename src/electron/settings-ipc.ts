@@ -13,6 +13,7 @@ import type {
   ImportReport,
   ImportRequest
 } from "./contracts.js";
+import type { AccessGuideApi } from "./disk-access.js";
 import { ImportServiceError } from "./import-service.js";
 import { isInternalUrl, isTrustedInternalSender, type InternalHost } from "./internal-url.js";
 import { DEFAULT_PROFILE_ID } from "./profile-manager.js";
@@ -220,7 +221,7 @@ function registerAutomationHandlers(host: SettingsHost): void {
 }
 
 /** Registers the `gordian-settings:*` IPC surface. Every call re-validates the sender origin. */
-export function registerSettingsIpc(host: SettingsHost): void {
+export function registerSettingsIpc(host: SettingsHost, accessGuide?: AccessGuideApi): void {
   handle("get-state", SETTINGS_ONLY, () => buildSettingsState(host));
   handle("navigate", ALL_INTERNAL, (event, input) => navigateSender(event, input));
   registerProfileHandlers(host);
@@ -242,6 +243,10 @@ export function registerSettingsIpc(host: SettingsHost): void {
       throw err;
     }
   });
+  // Opened by the import page itself when Chrome's data is out of reach, i.e. by the person.
+  handle("access-guide-open", SETTINGS_ONLY, async () =>
+    accessGuide ? accessGuide.open() : { opened: false, reason: "The setup guide is not available." }
+  );
   handle("import-run", SETTINGS_ONLY, async (_e, raw): Promise<ImportReport> => {
     const report = await host.importer.importFromChrome(await validateImportRequest(host, raw));
     host.broadcastState();

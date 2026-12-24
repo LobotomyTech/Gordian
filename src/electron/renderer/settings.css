@@ -355,6 +355,10 @@ select {
   background: var(--page);
 }
 
+.result .btn {
+  margin-top: 10px;
+}
+
 .result ul {
   margin: 6px 0 0;
   padding-left: 18px;

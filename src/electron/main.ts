@@ -4,6 +4,7 @@ import path from "node:path";
 import { app, nativeTheme } from "electron";
 import { GordianBrowserEngine, resolveElectronAssetPaths } from "./browser-engine.js";
 import { GordianControlServer } from "./control-server.js";
+import { DiskAccessGuide, offerAccessGuideAtLaunch } from "./disk-access-guide.js";
 import { registerInternalScheme } from "./internal-pages.js";
 import { applyLocalNetworkRuntimePolicy, applyLocalNetworkSwitches } from "./local-network.js";
 import { installAppMenu } from "./menu.js";
@@ -160,7 +161,8 @@ async function bootstrap(): Promise<void> {
   registerShellIpc(engine);
   installAppMenu(engine);
   await engine.init();
-  registerSettingsIpc(engine);
+  const accessGuide = new DiskAccessGuide({ stateDir, rendererDir, preloadPath, headless });
+  registerSettingsIpc(engine, accessGuide);
 
   const controlServer = new GordianControlServer({
     engine,
@@ -168,6 +170,7 @@ async function bootstrap(): Promise<void> {
     stateDir,
     cdpPort,
     webSocketDebuggerUrl,
+    accessGuide,
     onQuitRequested: () => app.quit()
   });
   activeServer = controlServer;
@@ -217,6 +220,8 @@ async function bootstrap(): Promise<void> {
 
   // Machine-readable readiness line for test harnesses & CLI launcher.
   process.stdout.write(`GORDIAN_READY ${JSON.stringify(desktopRecord)}\n`);
+  // Only a person opening the app sees this; agent and headless launches never get a panel.
+  void offerAccessGuideAtLaunch(accessGuide, stateDir, { agentLaunch: launchedByAgent, headless });
 }
 
 if (gotSingleInstanceLock) {
