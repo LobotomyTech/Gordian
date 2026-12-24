@@ -94,8 +94,13 @@ export interface ChromeSourceProfile {
   dir: string;
   /** Directory name, e.g. "Profile 8". */
   directoryName: string;
-  /** Display name from Chrome's Local State, e.g. "Siyu". */
   displayName: string;
+  email?: string;
+  lastUsed: boolean;
+  /** Missing counts indicate unreadable data, not an empty profile. */
+  visits?: number;
+  bookmarks?: number;
+  extensions: number;
   browser: "chrome" | "chrome-beta" | "chromium" | "edge" | "brave";
 }
 

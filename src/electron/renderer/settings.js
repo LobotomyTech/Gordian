@@ -163,7 +163,24 @@ $("#add-profile-form").addEventListener("submit", (event) => {
 /* ---------------- Import ---------------- */
 
 function sourceLabel(source) {
-  return `${BROWSER_NAMES[source.browser] ?? "Chrome"} — ${source.directoryName} (${source.displayName})`;
+  const identity = [source.displayName, source.email].filter(Boolean).join(" · ");
+  const ambiguous = sources.some((other) => other.dir !== source.dir &&
+    other.displayName === source.displayName && other.email === source.email);
+  return ambiguous ? `${identity} — ${BROWSER_NAMES[source.browser]} / ${source.directoryName}` : identity;
+}
+
+function renderSourcePreview() {
+  const source = sources.find((s) => s.dir === $("#source-profile").value);
+  $("#source-preview").hidden = !source;
+  if (!source) return;
+  const details = [BROWSER_NAMES[source.browser], source.directoryName];
+  $("#source-profile").title = sourceLabel(source);
+  if (source.lastUsed) details.push("Last used");
+  $("#source-details").textContent = details.join(" · ");
+  $("#source-counts").textContent = [
+    [source.visits, "visit"], [source.bookmarks, "bookmark"], [source.extensions, "extension"]
+  ].filter(([count]) => count !== undefined)
+    .map(([count, noun]) => `${count.toLocaleString()} ${noun}${count === 1 ? "" : "s"}`).join("  ·  ");
 }
 
 let importing = false;
@@ -206,10 +223,9 @@ async function loadSources() {
     ? sources.map((s) => el("option", { value: s.dir }, sourceLabel(s)))
     : [el("option", { value: "" }, accessDenied ? "Chrome data not available" : "No Chrome profiles found")]));
   select.disabled = sources.length === 0;
-  if (sources.length > 1) {
-    select.prepend(el("option", { value: "", disabled: "" }, "Choose a profile"));
-    select.value = sources.some((s) => s.dir === previous) ? previous : "";
-  }
+  if (sources.some((s) => s.dir === previous)) select.value = previous;
+  if (previous && previous !== select.value) $("#new-target-name").value = "";
+  renderSourcePreview();
   syncImportForm();
 }
 
@@ -229,7 +245,7 @@ function syncImportForm() {
   $("#new-target-row").hidden = !isNew;
   const nameInput = $("#new-target-name");
   if (isNew && !nameInput.value) {
-    nameInput.value = sources.find((s) => s.dir === $("#source-profile").value)?.displayName ?? "";
+    nameInput.value = sources.find((s) => s.dir === $("#source-profile").value)?.displayName.slice(0, nameInput.maxLength) ?? "";
   }
   const anyItem = [...document.querySelectorAll('input[name="item"]')].some((c) => c.checked);
   $("#import-button").disabled = importing || !$("#source-profile").value || !anyItem || (isNew && !nameInput.value.trim());
@@ -293,7 +309,7 @@ async function runImport() {
   }
 }
 
-$("#source-profile").addEventListener("change", () => { $("#new-target-name").value = ""; syncImportForm(); });
+$("#source-profile").addEventListener("change", () => { $("#new-target-name").value = ""; renderSourcePreview(); syncImportForm(); });
 $("#target-profile").addEventListener("change", syncImportForm);
 $("#new-target-name").addEventListener("input", syncImportForm);
 for (const box of document.querySelectorAll('input[name="item"]')) box.addEventListener("change", syncImportForm);

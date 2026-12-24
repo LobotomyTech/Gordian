@@ -1,7 +1,8 @@
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
 import {
   SourceAccessDeniedError,
@@ -39,8 +40,70 @@ describe("Chrome import source reading", () => {
       { browser: "edge", root: path.join(root, "missing"), keychain: [] }
     ]);
     assert.deepEqual(sources, [
-      { dir: profileDir, directoryName: "Profile 8", displayName: "Siyu", browser: "chrome" }
+      { dir: profileDir, directoryName: "Profile 8", displayName: "Siyu", browser: "chrome",
+        lastUsed: false, visits: 2, bookmarks: 3, extensions: 1 }
     ]);
+  });
+
+  it("prefers a populated profile over the last empty one and matches its primary account", async () => {
+    const source = path.join(root, "Activity");
+    const { profileDir: active } = await createChromeFixture(source, ORIGIN);
+    await mkdir(path.join(source, "Default"));
+    await writeFile(path.join(source, "Local State"), JSON.stringify({
+      profile: { last_used: "Default", info_cache: {
+        Default: { name: "Person 1", gaia_name: "Mia", user_name: "other@example.org" },
+        "Profile 8": { name: "Work" }
+      } }
+    }));
+    await writeFile(path.join(active, "Preferences"), JSON.stringify({
+      google: { services: { account_id: "primary" } },
+      account_info: [
+        { gaia: "secondary", email: "wrong@example.org" },
+        { gaia: "primary", email: "work@example.org", full_name: "Mia" }
+      ]
+    }));
+    const results = await listChromeSourceProfiles([{ browser: "chrome", root: source, keychain: [] }]);
+    assert.deepEqual(results.map((s) => [s.directoryName, s.displayName, s.email, s.lastUsed]), [
+      ["Profile 8", "Work", "work@example.org", false], ["Default", "Mia", "other@example.org", true]
+    ]);
+    assert.equal(JSON.stringify(results).includes("secondary"), false);
+  });
+
+  it("falls back to Preferences and avoids guessing which Google account belongs to a profile", async () => {
+    const source = path.join(root, "Fallback");
+    const dir = path.join(source, "Default");
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(source, "Local State"), "{");
+    await writeFile(path.join(dir, "History"), "invalid");
+    await writeFile(path.join(dir, "Bookmarks"), "{");
+    const list = () => listChromeSourceProfiles([{ browser: "chrome", root: source, keychain: [] }]);
+    await writeFile(path.join(dir, "Preferences"), JSON.stringify({
+      profile: { name: "Personal" }, account_info: [{ email: "a@example.org" }, { email: "b@example.org" }]
+    }));
+    const [personal] = await list();
+    assert.equal(personal?.displayName, "Personal");
+    assert.equal(personal?.email, undefined);
+    assert.equal(personal?.visits, undefined);
+    assert.equal(personal?.bookmarks, undefined);
+    await writeFile(path.join(dir, "Preferences"), JSON.stringify({
+      account_info: [{ email: "only@example.org", full_name: "Solo" }]
+    }));
+    const [sole] = await list();
+    assert.equal(sole?.displayName, "Solo");
+    assert.equal(sole?.email, "only@example.org");
+    await writeFile(path.join(dir, "Preferences"), "{");
+    assert.equal((await list())[0]?.displayName, "Default");
+  });
+
+  it("previews visit counts while Chrome holds an exclusive lock", async () => {
+    const db = new DatabaseSync(path.join(profileDir, "History"));
+    try {
+      db.exec("BEGIN EXCLUSIVE");
+      const [profile] = await listChromeSourceProfiles([{ browser: "chrome", root, keychain: [] }]);
+      assert.equal(profile?.visits, 2);
+    } finally {
+      db.close();
+    }
   });
 
   it("reports a permission problem instead of an empty list when browser data is unreadable", async () => {

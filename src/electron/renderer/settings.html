@@ -50,9 +50,13 @@
 
       <section class="card" data-section="import" hidden>
         <h2>Import from Chrome</h2>
-        <div class="row">
+        <div class="row source-row">
           <label for="source-profile">Source profile</label>
-          <select id="source-profile"></select>
+          <select id="source-profile" aria-describedby="source-preview"></select>
+          <div id="source-preview" aria-live="polite" hidden>
+            <div id="source-details" class="secondary"></div>
+            <div id="source-counts"></div>
+          </div>
         </div>
         <div class="row">
           <label for="target-profile">Target profile</label>
