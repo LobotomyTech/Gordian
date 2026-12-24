@@ -67,6 +67,22 @@ Gordian/
     └── takeover.test.ts
 ```
 
+## Build and install on macOS
+
+Use Node.js 22.12 or later, Python 3 and the Xcode Command Line Tools. No signing certificate is required for a local build.
+
+```bash
+npm ci
+npm run install:mac
+open /Applications/Gordian.app
+```
+
+`install:mac` replaces any existing installation after signature verification. To build in `release/` without installing, run `npm run package:mac`.
+
+The build prefers Apple Development, then Developer ID Application, with Hardened Runtime enabled. Without either identity it signs the app and its components ad-hoc without Hardened Runtime. Keychain access may need approval again after rebuilding. For distribution to other Macs, use Developer ID signing and notarization separately.
+
+To force a local build on a developer Mac, run `GORDIAN_SIGN_IDENTITY=- npm run package:mac`. To select a specific Apple identity, set the same variable to its full name or SHA-1 fingerprint. An invalid selection or a signing failure stops the build.
+
 ## Quick Start
 
 ```bash

@@ -21,7 +21,7 @@
     "copy:assets": "mkdir -p dist/src/electron/renderer && cp src/electron/preload.cjs dist/src/electron/preload.cjs && cp src/electron/tab-preload.cjs dist/src/electron/tab-preload.cjs && cp src/electron/access-guide-preload.cjs dist/src/electron/access-guide-preload.cjs && cp assets/Gordian.icns dist/src/electron/Gordian.icns && cp -R src/electron/renderer/. dist/src/electron/renderer/",
     "build": "tsc -p tsconfig.json && npm run copy:assets && chmod +x dist/src/cli.js dist/src/mcp/main.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && GORDIAN_USE_LOCAL_ELECTRON=1 node --test dist/tests/*.test.js",
+    "test": "npm run build && GORDIAN_USE_LOCAL_ELECTRON=1 node --test dist/tests/*.test.js tests/*.test.mjs",
     "start:desktop": "npm run build && env -u ELECTRON_RUN_AS_NODE ./node_modules/.bin/electron dist/src/electron/main.js",
     "package:mac": "node scripts/package-mac.mjs",
     "install:mac": "node scripts/package-mac.mjs --install"
@@ -34,7 +34,7 @@
     "minimumChromiumMilestone": 130
   },
   "devDependencies": {
-    "@electron/packager": "^19.0.5",
+    "@electron/packager": "^20.3.1",
     "@types/node": "^22.10.0",
     "electron": "^45.6.2",
     "typescript": "^5.7.2"
