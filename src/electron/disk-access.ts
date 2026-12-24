@@ -43,6 +43,8 @@ export interface AccessGuideApi {
 export async function checkChromeDataAccess(
   roots: readonly ChromeBrowserRoot[] = defaultChromeBrowserRoots()
 ): Promise<ChromeDataAccess> {
+  // Any blocked folder means "denied": macOS lets Gordian read folders some browsers leave
+  // unprotected (an unused Chromium, say) while still blocking Chrome itself.
   let found = false;
   for (const { root } of roots) {
     if (!existsSync(root)) {
@@ -51,14 +53,14 @@ export async function checkChromeDataAccess(
     found = true;
     try {
       await readdir(root);
-      return "granted";
     } catch (err) {
       if (!isPermissionError(err)) {
         throw err;
       }
+      return "denied";
     }
   }
-  return found ? "denied" : "absent";
+  return found ? "granted" : "absent";
 }
 
 export interface LaunchOfferInput {

@@ -46,8 +46,9 @@ describe("Full Disk Access detection and launch-time guide", () => {
     await mkdir(locked);
     await chmod(locked, NO_ACCESS);
     assert.equal(await checkChromeDataAccess([root(locked)]), "denied");
-    // One readable browser is enough to import from.
-    assert.equal(await checkChromeDataAccess([root(locked), root(readable)]), "granted");
+    // A readable folder from another browser does not mean Chrome is readable.
+    assert.equal(await checkChromeDataAccess([root(locked), root(readable)]), "denied");
+    assert.equal(await checkChromeDataAccess([root(readable), root(locked)]), "denied");
     assert.equal(await checkChromeDataAccess([root(path.join(base, "missing")), root(locked)]), "denied");
   });
 
