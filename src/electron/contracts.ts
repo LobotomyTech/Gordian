@@ -99,7 +99,8 @@ export interface ChromeSourceProfile {
   browser: "chrome" | "chrome-beta" | "chromium" | "edge" | "brave";
 }
 
-export type ImportItem = "cookies" | "extensions" | "passwords" | "bookmarks";
+export const IMPORT_ITEMS = ["cookies", "extensions", "passwords", "bookmarks", "history"] as const;
+export type ImportItem = typeof IMPORT_ITEMS[number];
 
 export interface ImportRequest {
   sourceDir: string;
@@ -115,6 +116,7 @@ export interface ImportReport {
   cookies?: { imported: number; skipped: number; domains: number };
   extensions?: { loaded: Array<{ id: string; name: string }>; skipped: Array<{ id: string; reason: string }> };
   passwords?: { imported: number; skipped: number };
+  history?: { imported: number };
   bookmarks?: { imported: number };
   /** Storage (localStorage/IndexedDB) copied alongside cookies. */
   storage?: { copied: boolean; reason?: string };

@@ -98,6 +98,12 @@ gordian daemon headless
 gordian daemon headful
 gordian daemon stop
 
+# Import into a new desktop profile. Choose the Chrome profile where you are signed in.
+gordian profile sources
+gordian profile import --source "Default" --new "Chrome Work" --items history,cookies
+gordian profile switch chrome-work
+# In that profile, open gordian://settings/history or press Cmd+Y to search imported visits.
+
 # Discover local Chrome / EGO Lite profiles and decrypt macOS cookies on import
 gordian profile discover
 gordian profile import --from ego --name work-ego --decrypt-cookies

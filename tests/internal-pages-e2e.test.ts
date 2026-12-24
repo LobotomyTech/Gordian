@@ -7,7 +7,7 @@ import path from "node:path";
 import { GordianRuntime, type GordianPage, type TabInfo } from "../src/index.js";
 
 const DEVELOPER_LEAK = /CDP|127\.0\.0\.1|ts_\d|persist:|TaskSpace/;
-const SETTINGS_ROUTES = ["profiles", "import", "automation", "approvals"];
+const SETTINGS_ROUTES = ["profiles", "import", "history", "automation", "approvals"];
 const NAVIGATION_SETTLE_MS = 500;
 
 interface PageSettingsState {

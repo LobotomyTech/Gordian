@@ -11,10 +11,11 @@ import {
   readChromeLogins,
   readChromeSettings,
   readSafeStorageKey,
-  toElectronCookie,
   type ChromeBrowserRoot
 } from "../context/chrome-source.js";
-import { readCookiesDatabase } from "../context/cookie-import.js";
+import { IMPORT_ITEMS } from "./contracts.js";
+import { importChromeHistory, readChromeHistory, type HistoryPage } from "../context/chrome-history.js";
+import { importCookies } from "./import-cookies.js";
 import { scanProfileExtensions } from "../context/profile-store.js";
 import type {
   ChromeImporterApi,
@@ -24,7 +25,7 @@ import type {
   ImportRequest,
   SavedLoginSummary
 } from "./contracts.js";
-import type { ProfileManager } from "./profile-manager.js";
+import { MAX_PROFILE_ID_LENGTH, sanitizeProfileId, type ProfileManager } from "./profile-manager.js";
 import {
   LOGIN_FILL_WORLD_ID,
   buildLoginFillScript,
@@ -67,10 +68,7 @@ interface ExtensionLoadResult {
   skipped: Map<string, string>;
 }
 
-const IMPORT_ITEMS: ReadonlySet<ImportItem> = new Set(["cookies", "extensions", "passwords", "bookmarks"]);
 const SITE_STORAGE_DIRS = ["Local Storage", "IndexedDB"] as const;
-/** Chrome ≥ 96 keeps cookies under Network/; older profiles keep them at the root. */
-const COOKIE_DB_CANDIDATES = [path.join("Network", "Cookies"), "Cookies"] as const;
 /** Chrome's per-install signature data; Chromium refuses unpacked extensions containing it. */
 const EXTENSION_SKIP_ENTRIES = new Set(["_metadata"]);
 const LEVELDB_LOCK_FILE = "LOCK";
@@ -79,7 +77,6 @@ const EXTENSIONS_DIR = "extensions";
 const BOOKMARKS_FILE = "bookmarks.json";
 const SETTINGS_FILE = "settings.json";
 const OWNER_ONLY_MODE = 0o600;
-const COOKIE_SET_BATCH_SIZE = 200;
 const HTTP_FORBIDDEN = 403;
 
 export class ChromeImportService implements ChromeImporterApi {
@@ -110,27 +107,53 @@ export class ChromeImportService implements ChromeImporterApi {
 
     // Site data must land on disk before Chromium opens this profile's storage.
     if (items.has("cookies")) {
-      report.storage = await this.copySiteStorage(request.sourceDir, profile);
+      try {
+        report.storage = await this.copySiteStorage(request.sourceDir, profile);
+      } catch {
+        const reason = "Some site data couldn't be copied. Close Chrome before trying again.";
+        report.storage = { copied: false, reason };
+        report.warnings.push(reason);
+      }
+      if (key) {
+        try {
+          report.cookies = await importCookies(request.sourceDir, key, this.deps.openSession(profile.partition), report.warnings);
+        } catch (err) {
+          report.warnings.push(isPermissionError(err) ? new SourceAccessDeniedError().message :
+            "Couldn't import cookies. Close Chrome and try importing cookies again.");
+        }
+      }
     }
-    const ses = this.deps.openSession(profile.partition);
-    if (items.has("cookies") && key) {
-      report.cookies = await importCookies(request.sourceDir, key, ses, report.warnings);
+    if (items.has("history")) {
+      try {
+        report.history = { imported: await importChromeHistory(request.sourceDir, this.profileDir(profile.id)) };
+      } catch (err) {
+        report.warnings.push(isPermissionError(err) ? new SourceAccessDeniedError().message :
+          "Couldn't read browsing history. Close Chrome and try importing history again.");
+      }
     }
     if (items.has("extensions")) {
-      report.extensions = await this.importExtensions(request.sourceDir, profile.id, ses);
+      report.extensions = await this.importExtensions(request.sourceDir, profile.id, this.deps.openSession(profile.partition));
     }
     if (items.has("passwords") && key) {
       report.passwords = await this.importPasswords(request.sourceDir, key, profile.id, report.warnings);
     }
     if (items.has("bookmarks")) {
-      await this.importBookmarksAndSettings(request.sourceDir, profile.id, ses, report);
+      await this.importBookmarksAndSettings(request.sourceDir, profile.id, this.deps.openSession(profile.partition), report);
     }
     console.info(
       `[gordian] Chrome import into "${profile.id}": cookies=${report.cookies?.imported ?? "-"} ` +
         `extensions=${report.extensions?.loaded.length ?? "-"} passwords=${report.passwords?.imported ?? "-"} ` +
-        `bookmarks=${report.bookmarks?.imported ?? "-"} storage=${report.storage?.copied ?? "-"}`
+        `history=${report.history?.imported ?? "-"} bookmarks=${report.bookmarks?.imported ?? "-"} storage=${report.storage?.copied ?? "-"}`
     );
     return report;
+  }
+
+  historyForSession(sender: Session, query: string, offset: number): HistoryPage {
+    // A background settings tab must never read the foreground profile's visits.
+    const owner = this.deps.profiles.list().find(({ partition }) =>
+      this.deps.isSessionOpen(partition) && this.deps.openSession(partition) === sender
+    );
+    return owner ? readChromeHistory(this.profileDir(owner.id), query, offset) : { visits: [], hasMore: false };
   }
 
   async listSavedLogins(profileId: string, origin?: string): Promise<SavedLoginSummary[]> {
@@ -232,7 +255,18 @@ export class ChromeImportService implements ChromeImporterApi {
     if (!name) {
       throw new ImportServiceError("Pass targetProfileId or newProfileName.", 400);
     }
-    const profile = await this.deps.profiles.ensureProfile(name, name);
+    // A new import must not merge into an existing partition, even for a source named Default.
+    const base = /[a-z0-9_]/i.test(name) ? sanitizeProfileId(name) : "chrome";
+    let id = base;
+    let displayName = name;
+    let suffix = 1;
+    while (this.deps.profiles.get(id) || existsSync(this.profileDir(id)) ||
+           existsSync(path.join(app.getPath("userData"), "Partitions", id))) {
+      const tail = `-${++suffix}`;
+      id = base.slice(0, MAX_PROFILE_ID_LENGTH - tail.length) + tail;
+      displayName = `${name} (${suffix})`;
+    }
+    const profile = await this.deps.profiles.ensureProfile(id, displayName);
     this.deps.onProfilesChanged();
     return profile;
   }
@@ -247,8 +281,8 @@ export class ChromeImportService implements ChromeImporterApi {
     }
     try {
       return await readSafeStorageKey(sourceDir, this.roots);
-    } catch (err) {
-      warnings.push(`Cookies and passwords were skipped because Chrome's data couldn't be unlocked. ${(err as Error).message}`);
+    } catch {
+      warnings.push("Couldn't unlock sign-ins. Allow access to Chrome in Keychain and try again.");
       return undefined;
     }
   }
@@ -424,61 +458,11 @@ async function validateImportRequest(request: ImportRequest): Promise<ReadonlySe
   if (!Array.isArray(request.items) || request.items.length === 0) {
     throw new ImportServiceError("Choose at least one item to import.", 400);
   }
-  const unknown = request.items.filter((item) => !IMPORT_ITEMS.has(item));
+  const unknown = request.items.filter((item) => !IMPORT_ITEMS.includes(item));
   if (unknown.length > 0) {
     throw new ImportServiceError(`Unknown import items: ${unknown.join(", ")}`, 400);
   }
   return new Set(request.items);
-}
-
-async function importCookies(
-  sourceDir: string,
-  key: Buffer,
-  ses: Session,
-  warnings: string[]
-): Promise<{ imported: number; skipped: number; domains: number }> {
-  const dbPath = COOKIE_DB_CANDIDATES.map((rel) => path.join(sourceDir, rel)).find((p) => existsSync(p));
-  if (!dbPath) {
-    return { imported: 0, skipped: 0, domains: 0 };
-  }
-  const { cookies, stats } = await readCookiesDatabase(dbPath, key);
-  const nowSeconds = Date.now() / 1000;
-  const domains = new Set<string>();
-  let imported = 0;
-  let skipped = stats.skippedCount;
-  let rejected = 0;
-  let firstRejection = "";
-  for (let i = 0; i < cookies.length; i += COOKIE_SET_BATCH_SIZE) {
-    const batch = cookies.slice(i, i + COOKIE_SET_BATCH_SIZE);
-    const outcomes = await Promise.allSettled(
-      batch.map(async (cookie) => {
-        const details = toElectronCookie(cookie, nowSeconds);
-        if (!details) {
-          return false; // Already expired.
-        }
-        await ses.cookies.set(details);
-        domains.add(cookie.domain.replace(/^\./, ""));
-        return true;
-      })
-    );
-    for (const outcome of outcomes) {
-      if (outcome.status === "fulfilled" && outcome.value) {
-        imported += 1;
-        continue;
-      }
-      skipped += 1;
-      if (outcome.status === "rejected") {
-        rejected += 1;
-        // Electron's rejection messages describe the rule that failed, never the cookie value.
-        firstRejection ||= (outcome.reason as Error).message;
-      }
-    }
-  }
-  if (rejected > 0) {
-    warnings.push(`${rejected} cookies were not accepted by the browser (for example: ${firstRejection}).`);
-  }
-  await ses.cookies.flushStore();
-  return { imported, skipped, domains: domains.size };
 }
 
 function parseOrigin(raw: string): string | null {

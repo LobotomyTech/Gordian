@@ -13,6 +13,8 @@ import {
   toElectronCookie
 } from "../src/context/chrome-source.js";
 import { deriveMacOsChromiumKey, readCookiesDatabase } from "../src/context/cookie-import.js";
+import type { Session } from "electron";
+import { importCookies } from "../src/electron/import-cookies.js";
 import { FIXTURE, createChromeFixture } from "./chrome-import-fixture.js";
 
 const ORIGIN = "http://127.0.0.1:4321";
@@ -98,6 +100,23 @@ describe("Chrome import source reading", () => {
     assert.equal(domain?.sameSite, "no_restriction");
 
     assert.equal(byName.get("expired"), undefined);
+  });
+
+  it("only counts cookies read back and never returns rejection details", async () => {
+    const warnings: string[] = [];
+    const session = {
+      cookies: {
+        async set(details: { name: string; value: string }) {
+          if (details.name === "gordian_session") throw new Error(details.value);
+        },
+        async flushStore() { return; },
+        async get() { return []; }
+      }
+    } as unknown as Session;
+    const result = await importCookies(profileDir, key, session, warnings);
+    assert.deepEqual(result, { imported: 0, domains: 0, skipped: 4 });
+    assert.equal(warnings.some((warning) => warning.includes(FIXTURE.cookieValue)), false);
+    assert.ok(warnings.some((warning) => warning.includes("3 cookies")));
   });
 
   it("counts bookmarks and separates applicable from non-applicable settings", async () => {

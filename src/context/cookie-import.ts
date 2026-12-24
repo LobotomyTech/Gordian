@@ -48,6 +48,7 @@ export interface DecryptedCookiesResult {
 }
 
 interface SqliteCookieRow {
+  top_frame_site_key: string;
   host_key: string;
   name: string;
   value: string;
@@ -228,8 +229,10 @@ export async function readCookiesDatabase(
   key: Buffer
 ): Promise<DecryptedCookiesResult> {
   const rows = await withSqliteSnapshot(cookiesPath, (db) => {
+    const hasPartition = db.prepare("PRAGMA table_info(cookies)").all().some((row) => row.name === "top_frame_site_key");
+    const partition = hasPartition ? "top_frame_site_key" : "'' AS top_frame_site_key";
     const stmt = db.prepare(
-      "SELECT host_key, name, value, path, expires_utc, is_secure, is_httponly, samesite, encrypted_value FROM cookies"
+      `SELECT host_key, name, value, path, expires_utc, is_secure, is_httponly, samesite, encrypted_value, ${partition} FROM cookies`
     );
     // WebKit timestamps (microseconds since 1601) exceed Number.MAX_SAFE_INTEGER.
     stmt.setReadBigInts(true);
@@ -240,6 +243,11 @@ export async function readCookiesDatabase(
   let skippedCount = 0;
 
   for (const row of rows) {
+    // SeedCookie has no partition key. Flattening a third-party cookie could replace a first-party sign-in.
+    if (row.top_frame_site_key) {
+      skippedCount += 1;
+      continue;
+    }
     try {
       const value = decryptChromiumCookieValue({
         encryptedValue: row.encrypted_value,

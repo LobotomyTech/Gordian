@@ -137,7 +137,7 @@ describe("Import from Chrome into an isolated Electron profile", () => {
     const report = await control<ImportReport>("POST", "/v1/import", {
       sourceDir: path.join(chromeRoot, FIXTURE.profileDirName),
       newProfileName: "Siyu Chrome",
-      items: ["cookies", "extensions", "passwords", "bookmarks"]
+      items: ["cookies", "extensions", "passwords", "bookmarks", "history"]
     });
     assertNoSecrets("import report", report);
     assert.equal(report.targetProfileId, TARGET_PROFILE);
@@ -148,6 +148,7 @@ describe("Import from Chrome into an isolated Electron profile", () => {
       skipped: []
     });
     assert.deepEqual(report.passwords, { imported: 1, skipped: 1 });
+    assert.deepEqual(report.history, { imported: 3 });
     assert.deepEqual(report.bookmarks, { imported: 3 });
     assert.deepEqual(report.settings, { imported: ["Preferred languages"], notImported: ["Home page", "Startup pages"] });
     assert.deepEqual(report.warnings, []);
@@ -176,6 +177,19 @@ describe("Import from Chrome into an isolated Electron profile", () => {
       `/v1/profiles/${TARGET_PROFILE}/extensions`
     );
     assert.deepEqual(extensions.map((e) => e.id), [extensionId]);
+  });
+
+  it("does not duplicate visits or merge a new import into a profile with the same name", async () => {
+    const sourceDir = path.join(chromeRoot, FIXTURE.profileDirName);
+    const repeat = await control<ImportReport>("POST", "/v1/import", {
+      sourceDir, targetProfileId: TARGET_PROFILE, items: ["history"]
+    });
+    assert.equal(repeat.history?.imported, 0);
+    const collision = await control<ImportReport>("POST", "/v1/import", {
+      sourceDir, newProfileName: "Default", items: ["history"]
+    });
+    assert.notEqual(collision.targetProfileId, "default");
+    assert.equal(collision.history?.imported, 3);
   });
 
   it("lists saved logins without secrets and fills the sign-in form", async () => {
@@ -226,5 +240,31 @@ describe("Import from Chrome into an isolated Electron profile", () => {
 
     const log = await readFile(path.join(stateDir, "electron.log"), "utf8");
     assertNoSecrets("electron.log", log);
+  });
+
+  it("shows imported visits after restart only in the owning session", async () => {
+    for (const [profileId, isolated, expected] of [
+      [TARGET_PROFILE, false, 3], ["default", false, 0], [TARGET_PROFILE, true, 0]
+    ] as const) {
+      const task = await runtime.createTask({ name: "history-check", profileId, isolated });
+      const page = task.page("p1")!;
+      await page.goto("gordian://settings/history");
+      const count = await poll(() => page.evaluate(() =>
+        document.querySelector("#chrome-visits")?.childElementCount ?
+          document.querySelectorAll("#chrome-visits .item").length : -1
+      ), (value) => value !== -1);
+      assert.equal(count, expected);
+      if (expected) {
+        await page.evaluate(() => {
+          const query = document.querySelector<HTMLInputElement>("#history-query")!;
+          query.value = "archive";
+          query.dispatchEvent(new Event("input"));
+        });
+        assert.equal(await poll(() => page.evaluate(() =>
+          document.querySelectorAll("#chrome-visits .item").length
+        ), (value) => value === 2), 2);
+      }
+      await task.finish();
+    }
   });
 });

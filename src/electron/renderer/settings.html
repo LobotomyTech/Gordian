@@ -20,6 +20,10 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4M7.5 8.5 12 4l4.5 4.5M4 14v4.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V14" /></svg>
           Import from Chrome
         </a>
+        <a class="nav-item" href="/history" data-route="history">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4v6h6M3 10a9 9 0 1 1 2 8M12 7v5l4 2" /></svg>
+          Imported history
+        </a>
         <a class="nav-item" href="/automation" data-route="automation">
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3" /><path d="M12 3v2.5M12 18.5V21M5.6 5.6l1.8 1.8M16.6 16.6l1.8 1.8M3 12h2.5M18.5 12H21M5.6 18.4l1.8-1.8M16.6 7.4l1.8-1.8" /></svg>
           Background &amp; Automation
@@ -60,11 +64,13 @@
         </div>
         <fieldset class="row stacked">
           <legend>Data to import</legend>
+          <label class="check"><input type="checkbox" name="item" value="history" checked />Browsing history</label>
           <label class="check"><input type="checkbox" name="item" value="cookies" checked />Cookies &amp; Login Sessions</label>
           <label class="check"><input type="checkbox" name="item" value="extensions" checked />Extensions</label>
           <label class="check"><input type="checkbox" name="item" value="passwords" checked />Saved Passwords</label>
           <label class="check"><input type="checkbox" name="item" value="bookmarks" checked />Bookmarks &amp; Settings</label>
         </fieldset>
+        <label class="check"><input type="checkbox" id="switch-on-import" checked />Open the target profile after import</label>
         <div class="row actions">
           <p class="secondary">macOS may ask you to allow access to Chrome's saved data.</p>
           <button class="btn primary" id="import-button" type="button">Import Data</button>
@@ -74,6 +80,16 @@
           <h3>Pending Actions</h3>
           <ul class="list" data-pending-list></ul>
         </div>
+      </section>
+
+      <section class="card" data-section="history" hidden>
+        <h2>Imported history</h2>
+        <div class="row">
+          <label for="history-query">Search this profile</label>
+          <input id="history-query" type="text" maxlength="4096" placeholder="Title or address" />
+        </div>
+        <ul class="list" id="chrome-visits"></ul>
+        <button class="btn text" id="more-visits" type="button" hidden>Show older visits</button>
       </section>
 
       <section class="card" data-section="automation" hidden>

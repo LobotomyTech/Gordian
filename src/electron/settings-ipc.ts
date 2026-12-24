@@ -1,5 +1,6 @@
-import { ipcMain, session, webContents, type IpcMainInvokeEvent } from "electron";
+import { ipcMain, webContents, type IpcMainInvokeEvent } from "electron";
 import { normalizeNavigationUrl } from "./browser-engine.js";
+import { IMPORT_ITEMS } from "./contracts.js";
 import type {
   ApprovalCenterApi,
   ApprovalKind,
@@ -7,14 +8,12 @@ import type {
   BackgroundControllerApi,
   BackgroundSettings,
   ApprovalPolicy,
-  ChromeImporterApi,
   DownloadInfo,
-  ImportItem,
   ImportReport,
   ImportRequest
 } from "./contracts.js";
 import type { AccessGuideApi } from "./disk-access.js";
-import { ImportServiceError } from "./import-service.js";
+import { ImportServiceError, type ChromeImportService } from "./import-service.js";
 import { isInternalUrl, isTrustedInternalSender, type InternalHost } from "./internal-url.js";
 import { DEFAULT_PROFILE_ID } from "./profile-manager.js";
 import type { BrowserStateSnapshot, ProfileInfo } from "./types.js";
@@ -30,14 +29,13 @@ const ERR_ABORTED = -3;
 
 const SETTINGS_ONLY: readonly InternalHost[] = ["settings"];
 const ALL_INTERNAL: readonly InternalHost[] = ["settings", "newtab"];
-const IMPORT_ITEMS: readonly ImportItem[] = ["cookies", "extensions", "passwords", "bookmarks"];
 const POLICY_SCOPES = ["agent", "human"] as const;
 const POLICY_ACTIONS: readonly ApprovalPolicyAction[] = ["ask", "allow", "deny"];
 
 /** Everything the settings pages need from the engine; matches `GordianBrowserEngine` after merge. */
 export interface SettingsHost {
   readonly approvals: ApprovalCenterApi;
-  readonly importer: ChromeImporterApi;
+  readonly importer: Pick<ChromeImportService, "listSourceProfiles" | "importFromChrome" | "historyForSession" | "listExtensions">;
   readonly background: BackgroundControllerApi;
   listDownloads(filter?: { spaceId?: string; tabId?: string }): DownloadInfo[] | Promise<DownloadInfo[]>;
   getStateSnapshot(): BrowserStateSnapshot;
@@ -65,13 +63,6 @@ export interface SettingsState {
   downloads: Array<{ id: string; fileName: string; state: DownloadInfo["state"]; receivedBytes: number; totalBytes: number }>;
 }
 
-function listProfileExtensions(profile: ProfileInfo): Array<{ id: string; name: string }> {
-  return session
-    .fromPartition(profile.partition)
-    .extensions.getAllExtensions()
-    .map((ext) => ({ id: ext.id, name: ext.name }));
-}
-
 async function buildSettingsState(host: SettingsHost): Promise<SettingsState> {
   const snapshot = host.getStateSnapshot();
   const { agent, human } = host.approvals.getPolicy();
@@ -85,7 +76,7 @@ async function buildSettingsState(host: SettingsHost): Promise<SettingsState> {
       isActive: p.id === snapshot.activeProfileId,
       canDelete:
         p.id !== snapshot.activeProfileId && p.id !== DEFAULT_PROFILE_ID && snapshot.profiles.length > 1,
-      extensions: listProfileExtensions(p)
+      extensions: host.importer.listExtensions(p.id).map(({ id, name }) => ({ id, name }))
     })),
     background: host.background.get(),
     policy: { agent, human },
@@ -226,6 +217,13 @@ export function registerSettingsIpc(host: SettingsHost, accessGuide?: AccessGuid
   handle("navigate", ALL_INTERNAL, (event, input) => navigateSender(event, input));
   registerProfileHandlers(host);
   registerAutomationHandlers(host);
+  handle("chrome-history", SETTINGS_ONLY, (event, query, offset) => {
+    if (typeof query !== "string" || query.length > MAX_NAVIGATION_INPUT_LENGTH ||
+        typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) {
+      throw new Error("Invalid history search.");
+    }
+    return host.importer.historyForSession(event.sender.session, query, offset);
+  });
   handle("import-sources", SETTINGS_ONLY, async () => {
     try {
       const sources = (await host.importer.listSourceProfiles()).map((s) => ({
