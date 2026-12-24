@@ -10,12 +10,14 @@ import { packager } from "@electron/packager";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
 const installToApplications = process.argv.includes("--install");
-const DEVELOPER_ID_PREFIX = "Developer ID Application:";
+// Gordian is built and run on this Mac, so a development certificate is the right default; a
+// Developer ID is only needed to hand the app to other machines.
+const SIGNING_IDENTITY_PREFIXES = ["Apple Development:", "Developer ID Application:"];
 
 /**
  * macOS ties the "Gordian Safe Storage" Keychain item (cookie and password encryption) to the
  * app's code signature. An ad-hoc signature changes on every build, so each rebuild made macOS
- * ask again for Keychain access. A stable Developer ID keeps that grant across rebuilds.
+ * ask again for Keychain access. A stable team certificate keeps that grant across rebuilds.
  */
 function resolveSigningIdentity() {
   if (process.env.GORDIAN_SIGN_IDENTITY) {
@@ -28,8 +30,14 @@ function resolveSigningIdentity() {
     console.warn("[package-mac] Cannot list signing identities:", err);
     return undefined;
   }
-  const match = listing.split("\n").map((line) => /"([^"]+)"/.exec(line)?.[1]).find((name) => name?.startsWith(DEVELOPER_ID_PREFIX));
-  return match;
+  const names = listing.split("\n").map((line) => /"([^"]+)"/.exec(line)?.[1]).filter(Boolean);
+  for (const prefix of SIGNING_IDENTITY_PREFIXES) {
+    const match = names.find((name) => name.startsWith(prefix));
+    if (match) {
+      return match;
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -96,7 +104,7 @@ async function main() {
   if (signingIdentity) {
     console.log(`[package-mac] Signing with ${signingIdentity}`);
   } else {
-    console.warn("[package-mac] No Developer ID found; the app stays ad-hoc signed and macOS will ask for Keychain access after each rebuild.");
+    console.warn("[package-mac] No signing certificate found; the app stays ad-hoc signed and macOS will ask for Keychain access after each rebuild.");
   }
   console.log(`[package-mac] 4/4 Packaging Gordian.app (Electron ${electronPkg.version}, darwin-${arch})...`);
   const appPaths = await packager({
