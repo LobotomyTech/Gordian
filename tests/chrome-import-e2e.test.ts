@@ -1,6 +1,6 @@
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -122,6 +122,9 @@ describe("Import from Chrome into an isolated Electron profile", () => {
 
     const seedPartition = path.join(stateDir, "electron-data", "Partitions", "seed");
     ({ extensionId } = await createChromeFixture(chromeRoot, baseUrl, seedPartition));
+    await writeFile(path.join(chromeRoot, FIXTURE.profileDirName, "AccountBookmarks"), JSON.stringify({
+      roots: { bookmark_bar: { type: "folder", children: [{ type: "url", name: "Account sample", url: baseUrl + "/check" }] } }
+    }));
     await startRuntime();
   });
 
@@ -149,7 +152,7 @@ describe("Import from Chrome into an isolated Electron profile", () => {
     });
     assert.deepEqual(report.passwords, { imported: 1, skipped: 1 });
     assert.deepEqual(report.history, { imported: 3 });
-    assert.deepEqual(report.bookmarks, { imported: 3 });
+    assert.deepEqual(report.bookmarks, { imported: 4 });
     assert.deepEqual(report.settings, { imported: ["Preferred languages"], notImported: ["Home page", "Startup pages"] });
     assert.deepEqual(report.warnings, []);
 
@@ -190,6 +193,20 @@ describe("Import from Chrome into an isolated Electron profile", () => {
     });
     assert.notEqual(collision.targetProfileId, "default");
     assert.equal(collision.history?.imported, 3);
+  });
+
+  it("reports unreadable bookmarks without leaking input or replacing the previous import", async () => {
+    const sourceDir = await mkdtemp(path.join(chromeRoot, "broken-"));
+    const sentinel = "malformed-private-input";
+    await writeFile(path.join(sourceDir, "AccountBookmarks"), sentinel);
+    await writeFile(path.join(sourceDir, "Preferences"), sentinel);
+    const report = await control<ImportReport>("POST", "/v1/import", {
+      sourceDir, targetProfileId: TARGET_PROFILE, items: ["bookmarks"]
+    });
+    assert.equal(report.bookmarks, undefined);
+    assert.equal(report.warnings.length, 2);
+    assert.equal(JSON.stringify(report).includes(sentinel), false);
+    assert.equal((await readFile(path.join(stateDir, "electron.log"), "utf8")).includes(sentinel), false);
   });
 
   it("lists saved logins without secrets and fills the sign-in form", async () => {
@@ -240,6 +257,30 @@ describe("Import from Chrome into an isolated Electron profile", () => {
 
     const log = await readFile(path.join(stateDir, "electron.log"), "utf8");
     assertNoSecrets("electron.log", log);
+  });
+
+  it("shows and searches imported bookmarks only in the owning session after restart", async () => {
+    for (const [profileId, isolated, expected] of [
+      [TARGET_PROFILE, false, 4], ["default", false, 0], [TARGET_PROFILE, true, 0]
+    ] as const) {
+      const task = await runtime.createTask({ name: "bookmark-check", profileId, isolated });
+      const page = task.page("p1")!;
+      await page.goto("gordian://settings/bookmarks");
+      const count = () => page.evaluate(() => document.querySelector("#chrome-bookmarks")?.childElementCount
+        ? document.querySelectorAll("#chrome-bookmarks .item").length : -1);
+      assert.equal(await poll(count, (n) => n >= 0), expected);
+      if (expected) {
+        await page.evaluate(() => {
+          const query = document.querySelector<HTMLInputElement>("#bookmarks-query")!;
+          query.value = "account sample";
+          query.dispatchEvent(new Event("input"));
+        });
+        assert.equal(await poll(count, (n) => n === 1), 1);
+        await page.evaluate(() => document.querySelector<HTMLButtonElement>("#chrome-bookmarks button")!.click());
+        assert.equal(await poll(() => page.title(), (title) => title === "/check"), "/check");
+      }
+      await task.finish();
+    }
   });
 
   it("shows imported visits after restart only in the owning session", async () => {

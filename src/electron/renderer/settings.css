@@ -339,6 +339,10 @@ select {
   min-width: 0;
 }
 
+#chrome-bookmarks .secondary {
+  overflow-wrap: anywhere;
+}
+
 .item-text > div:first-child {
   overflow: hidden;
   text-overflow: ellipsis;

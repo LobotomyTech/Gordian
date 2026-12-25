@@ -20,6 +20,10 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4M7.5 8.5 12 4l4.5 4.5M4 14v4.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V14" /></svg>
           Import from Chrome
         </a>
+        <a class="nav-item" href="/bookmarks" data-route="bookmarks">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v17l-6-4-6 4z"/></svg>
+          Imported bookmarks
+        </a>
         <a class="nav-item" href="/history" data-route="history">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4v6h6M3 10a9 9 0 1 1 2 8M12 7v5l4 2" /></svg>
           Imported history
@@ -50,6 +54,7 @@
 
       <section class="card" data-section="import" hidden>
         <h2>Import from Chrome</h2>
+        <p class="secondary">Importing copies your data once. To update bookmarks, import them again.</p>
         <div class="row source-row">
           <label for="source-profile">Source profile</label>
           <select id="source-profile" aria-describedby="source-preview"></select>
@@ -84,6 +89,16 @@
           <h3>Pending Actions</h3>
           <ul class="list" data-pending-list></ul>
         </div>
+      </section>
+
+      <section class="card" data-section="bookmarks" hidden>
+        <h2>Imported bookmarks</h2>
+        <div class="row">
+          <label for="bookmarks-query">Search this profile</label>
+          <input id="bookmarks-query" type="text" maxlength="4096" placeholder="Title, folder or address" />
+        </div>
+        <ul class="list" id="chrome-bookmarks"></ul>
+        <button class="btn text" id="more-bookmarks" type="button" hidden>Show more bookmarks</button>
       </section>
 
       <section class="card" data-section="history" hidden>

@@ -1,7 +1,7 @@
 "use strict";
 
 const api = window.gordianSettings;
-const ROUTES = ["profiles", "import", "history", "automation", "approvals"];
+const ROUTES = ["profiles", "import", "bookmarks", "history", "automation", "approvals"];
 const DEFAULT_ROUTE = "profiles";
 const REFRESH_INTERVAL_MS = 3000;
 const NEW_PROFILE_VALUE = "__new__";
@@ -93,6 +93,7 @@ function showRoute() {
   }
   if (route === "import") void loadSources();
   if (route === "history") void loadHistory();
+  if (route === "bookmarks") void loadBookmarks();
 }
 
 document.querySelector("nav").addEventListener("click", (event) => {
@@ -176,6 +177,9 @@ function renderSourcePreview() {
   const details = [BROWSER_NAMES[source.browser], source.directoryName];
   $("#source-profile").title = sourceLabel(source);
   if (source.lastUsed) details.push("Last used");
+  if (source.bookmarkError === "denied") details.push("Allow Full Disk Access to read bookmarks.");
+  else if (source.bookmarkError === "encrypted") details.push("Encrypted bookmarks can't be imported yet.");
+  else if (source.bookmarkError) details.push("Couldn't read bookmarks.");
   $("#source-details").textContent = details.join(" · ");
   $("#source-counts").textContent = [
     [source.visits, "visit"], [source.bookmarks, "bookmark"], [source.extensions, "extension"]
@@ -296,6 +300,7 @@ async function runImport() {
     result.replaceChildren(describeReport(report));
     if (switchAfter && report.targetProfileId !== state?.activeProfileId &&
         (!request.items.includes("cookies") || report.cookies?.imported > 0) &&
+        (!request.items.includes("bookmarks") || report.bookmarks) &&
         (!request.items.includes("history") || report.history)) {
       await openImportedProfile(report);
     }
@@ -315,50 +320,58 @@ $("#new-target-name").addEventListener("input", syncImportForm);
 for (const box of document.querySelectorAll('input[name="item"]')) box.addEventListener("change", syncImportForm);
 $("#import-button").addEventListener("click", () => void runImport());
 
-/* ---------------- Imported history ---------------- */
+/* ---------------- Imported bookmarks and history ---------------- */
 
-let historyRequest = 0;
-let historyTimer;
-const HISTORY_SEARCH_DELAY_MS = 180;
+const SEARCH_DELAY_MS = 180;
 
-async function loadHistory(append = false) {
-  const request = ++historyRequest;
-  const list = $("#chrome-visits");
-  const more = $("#more-visits");
-  more.hidden = true;
-  if (!append) list.replaceChildren();
-  try {
-    const page = await api.chromeHistory($("#history-query").value.trim(), list.childElementCount);
-    if (request !== historyRequest) return;
-    for (const visit of page.visits) {
-      const site = new URL(visit.url).hostname;
-      const when = new Date(visit.visitedAt).toLocaleString();
-      list.append(el("li", { class: "item" },
-        el("div", { class: "item-text" }, el("div", {}, visit.title || site),
-          el("div", { class: "secondary" }, `${site} · ${when}`)),
-        button("Open", "text", async () => {
-          try {
-            await api.navigate(visit.url);
-          } catch {
-            list.prepend(el("li", { class: "message" }, "Couldn't open this address."));
-          }
-        })));
-    }
-    if (!list.childElementCount) list.append(el("li", { class: "empty" },
-      $("#history-query").value.trim() ? "No matching visits." : "No history imported in this profile."));
-    more.hidden = !page.hasMore;
-  } catch {
-    if (request === historyRequest) list.replaceChildren(el("li", { class: "empty" }, "Couldn't load history."));
-  }
+function importedRow({ title, url, folder, visitedAt }) {
+  const site = url && new URL(url).hostname;
+  const detail = visitedAt ? new Date(visitedAt).toLocaleString() : folder;
+  return el("li", { class: "item" },
+    el("div", { class: "item-text" }, el("div", {}, title || site || "Bookmark"),
+      el("div", { class: "secondary" }, [site || "Address unavailable", detail].filter(Boolean).join(" · "))),
+    url && button("Open", "text", async function () {
+      try {
+        await api.navigate(url);
+      } catch {
+        this.closest("li").append(el("span", { class: "message" }, "Couldn't open this address."));
+      }
+    }));
 }
 
-$("#history-query").addEventListener("input", () => {
-  ++historyRequest;
-  $("#more-visits").hidden = true;
-  clearTimeout(historyTimer);
-  historyTimer = setTimeout(() => void loadHistory(), HISTORY_SEARCH_DELAY_MS);
-});
-$("#more-visits").addEventListener("click", () => void loadHistory(true));
+function importedList(kind, id, read) {
+  let request = 0;
+  let timer;
+  const query = $(`#${kind}-query`);
+  const list = $(`#chrome-${id}`);
+  const more = $(`#more-${id}`);
+  async function load(append = false) {
+    const current = ++request;
+    more.hidden = true;
+    if (!append) list.replaceChildren();
+    try {
+      const page = await read(query.value.trim(), list.childElementCount);
+      if (current !== request) return;
+      for (const row of page.items ?? page.visits) list.append(importedRow(row));
+      if (!list.childElementCount) list.append(el("li", { class: "empty" },
+        query.value.trim() ? `No matching ${id}.` : `No ${kind} imported in this profile.`));
+      more.hidden = !page.hasMore;
+    } catch {
+      if (current === request) list.replaceChildren(el("li", { class: "empty" }, `Couldn't load ${kind}.`));
+    }
+  }
+  query.addEventListener("input", () => {
+    ++request;
+    more.hidden = true;
+    clearTimeout(timer);
+    timer = setTimeout(() => void load(), SEARCH_DELAY_MS);
+  });
+  more.addEventListener("click", () => void load(true));
+  return load;
+}
+
+const loadHistory = importedList("history", "visits", api.chromeHistory);
+const loadBookmarks = importedList("bookmarks", "bookmarks", api.chromeBookmarks);
 
 /* ---------------- Automation ---------------- */
 

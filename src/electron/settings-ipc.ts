@@ -35,7 +35,7 @@ const POLICY_ACTIONS: readonly ApprovalPolicyAction[] = ["ask", "allow", "deny"]
 /** Everything the settings pages need from the engine; matches `GordianBrowserEngine` after merge. */
 export interface SettingsHost {
   readonly approvals: ApprovalCenterApi;
-  readonly importer: Pick<ChromeImportService, "listSourceProfiles" | "importFromChrome" | "historyForSession" | "listExtensions">;
+  readonly importer: Pick<ChromeImportService, "listSourceProfiles" | "importFromChrome" | "historyForSession" | "bookmarksForSession" | "listExtensions">;
   readonly background: BackgroundControllerApi;
   listDownloads(filter?: { spaceId?: string; tabId?: string }): DownloadInfo[] | Promise<DownloadInfo[]>;
   getStateSnapshot(): BrowserStateSnapshot;
@@ -165,7 +165,7 @@ function navigateSender(event: IpcMainInvokeEvent, input: unknown): void {
   const target = normalizeNavigationUrl(requireString(input, "address", MAX_NAVIGATION_INPUT_LENGTH));
   event.sender.loadURL(target).catch((err: unknown) => {
     if ((err as { errno?: number } | undefined)?.errno !== ERR_ABORTED) {
-      console.error(`[gordian] new tab navigation to ${target} failed:`, err);
+      console.error("[gordian] Internal page navigation failed.");
     }
   });
 }
@@ -217,13 +217,17 @@ export function registerSettingsIpc(host: SettingsHost, accessGuide?: AccessGuid
   handle("navigate", ALL_INTERNAL, (event, input) => navigateSender(event, input));
   registerProfileHandlers(host);
   registerAutomationHandlers(host);
-  handle("chrome-history", SETTINGS_ONLY, (event, query, offset) => {
-    if (typeof query !== "string" || query.length > MAX_NAVIGATION_INPUT_LENGTH ||
-        typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) {
-      throw new Error("Invalid history search.");
-    }
-    return host.importer.historyForSession(event.sender.session, query, offset);
-  });
+  for (const category of ["history", "bookmarks"] as const) {
+    handle(`chrome-${category}`, SETTINGS_ONLY, (event, query, offset) => {
+      if (typeof query !== "string" || query.length > MAX_NAVIGATION_INPUT_LENGTH ||
+          typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) {
+        throw new Error("Invalid search.");
+      }
+      return category === "history"
+        ? host.importer.historyForSession(event.sender.session, query, offset)
+        : host.importer.bookmarksForSession(event.sender.session, query, offset);
+    });
+  }
   handle("import-sources", SETTINGS_ONLY, async () => {
     try {
       const sources = await host.importer.listSourceProfiles();

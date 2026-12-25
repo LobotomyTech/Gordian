@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
+import { readChromeBookmarks } from "./chrome-bookmarks.js";
 import { scanProfileExtensions } from "./profile-store.js";
 import os from "node:os";
 import path from "node:path";
@@ -12,6 +13,8 @@ import {
   type KeychainEntrySpec
 } from "./cookie-import.js";
 import type { SeedCookie } from "./isolation.js";
+
+export { countBookmarkUrls } from "./chrome-bookmarks.js";
 
 /**
  * Read-only access to a Chromium-family user profile (Chrome, Edge, Brave...) for import.
@@ -120,7 +123,7 @@ export async function listChromeSourceProfiles(
       const dir = path.join(root, entry.name);
       const [prefs, bookmarks, extensions, visits] = await Promise.all([
         readMetadata(path.join(dir, "Preferences")),
-        readMetadata(path.join(dir, "Bookmarks")),
+        readChromeBookmarks(dir),
         scanProfileExtensions(dir),
         countVisits(dir)
       ]);
@@ -129,7 +132,7 @@ export async function listChromeSourceProfiles(
         ...profileIdentity(entry.name, state?.profile?.info_cache?.[entry.name], prefs),
         lastUsed: state?.profile?.last_used === entry.name,
         ...(visits === undefined ? {} : { visits }),
-        ...(bookmarks ? { bookmarks: countBookmarkUrls(bookmarks) } : {}),
+        ...("count" in bookmarks ? { bookmarks: bookmarks.count } : { bookmarkError: bookmarks.error }),
         extensions: extensions.length
       });
     }
@@ -322,20 +325,6 @@ function decodeLoginRow(row: LoginRow, key: Buffer): ChromeSavedLogin | undefine
     passwordElement: row.password_element ?? "",
     password
   };
-}
-
-/** Counts URL entries across all bookmark roots (bar, other, mobile). */
-export function countBookmarkUrls(bookmarks: unknown): number {
-  const visit = (node: unknown): number => {
-    if (!node || typeof node !== "object") {
-      return 0;
-    }
-    const typed = node as { type?: string; children?: unknown[] };
-    const own = typed.type === "url" ? 1 : 0;
-    return own + (Array.isArray(typed.children) ? typed.children.reduce<number>((sum, child) => sum + visit(child), 0) : 0);
-  };
-  const roots = (bookmarks as { roots?: Record<string, unknown> } | null)?.roots ?? {};
-  return Object.values(roots).reduce<number>((sum, root) => sum + visit(root), 0);
 }
 
 export interface ChromeSettingsSummary {

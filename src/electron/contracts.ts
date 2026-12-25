@@ -100,6 +100,7 @@ export interface ChromeSourceProfile {
   /** Missing counts indicate unreadable data, not an empty profile. */
   visits?: number;
   bookmarks?: number;
+  bookmarkError?: "denied" | "encrypted" | "invalid";
   extensions: number;
   browser: "chrome" | "chrome-beta" | "chromium" | "edge" | "brave";
 }

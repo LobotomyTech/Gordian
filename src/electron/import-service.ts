@@ -3,7 +3,6 @@ import { cp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promi
 import path from "node:path";
 import { app, type Session, type WebContents } from "electron";
 import {
-  countBookmarkUrls,
   SourceAccessDeniedError,
   defaultChromeBrowserRoots,
   isPermissionError,
@@ -14,6 +13,7 @@ import {
   type ChromeBrowserRoot
 } from "../context/chrome-source.js";
 import { IMPORT_ITEMS } from "./contracts.js";
+import { importChromeBookmarks, readImportedBookmarks, type BookmarkPage } from "../context/chrome-bookmarks.js";
 import { importChromeHistory, readChromeHistory, type HistoryPage } from "../context/chrome-history.js";
 import { importCookies } from "./import-cookies.js";
 import { scanProfileExtensions } from "../context/profile-store.js";
@@ -74,9 +74,7 @@ const EXTENSION_SKIP_ENTRIES = new Set(["_metadata"]);
 const LEVELDB_LOCK_FILE = "LOCK";
 const PERSIST_PREFIX = "persist:";
 const EXTENSIONS_DIR = "extensions";
-const BOOKMARKS_FILE = "bookmarks.json";
 const SETTINGS_FILE = "settings.json";
-const OWNER_ONLY_MODE = 0o600;
 const HTTP_FORBIDDEN = 403;
 
 export class ChromeImportService implements ChromeImporterApi {
@@ -149,11 +147,20 @@ export class ChromeImportService implements ChromeImporterApi {
   }
 
   historyForSession(sender: Session, query: string, offset: number): HistoryPage {
-    // A background settings tab must never read the foreground profile's visits.
-    const owner = this.deps.profiles.list().find(({ partition }) =>
+    const owner = this.sessionOwner(sender);
+    return owner ? readChromeHistory(this.profileDir(owner.id), query, offset) : { visits: [], hasMore: false };
+  }
+
+  async bookmarksForSession(sender: Session, query: string, offset: number): Promise<BookmarkPage> {
+    const owner = this.sessionOwner(sender);
+    return owner ? readImportedBookmarks(this.profileDir(owner.id), query, offset) : { items: [], hasMore: false };
+  }
+
+  // A background settings tab must never read the foreground profile's data.
+  private sessionOwner(sender: Session): ProfileInfo | undefined {
+    return this.deps.profiles.list().find(({ partition }) =>
       this.deps.isSessionOpen(partition) && this.deps.openSession(partition) === sender
     );
-    return owner ? readChromeHistory(this.profileDir(owner.id), query, offset) : { visits: [], hasMore: false };
   }
 
   async listSavedLogins(profileId: string, origin?: string): Promise<SavedLoginSummary[]> {
@@ -406,25 +413,31 @@ export class ChromeImportService implements ChromeImporterApi {
     report: ImportReport
   ): Promise<void> {
     const profileDir = this.profileDir(profileId);
-    await mkdir(profileDir, { recursive: true });
-    const bookmarksPath = path.join(sourceDir, "Bookmarks");
-    let imported = 0;
-    if (existsSync(bookmarksPath)) {
-      const raw = await readFile(bookmarksPath, "utf8");
-      imported = countBookmarkUrls(JSON.parse(raw));
-      await writeFile(path.join(profileDir, BOOKMARKS_FILE), raw, { mode: OWNER_ONLY_MODE });
+    try {
+      const result = await importChromeBookmarks(sourceDir, profileDir);
+      if ("imported" in result) report.bookmarks = result;
+      else if (result.error === "denied") report.warnings.push(new SourceAccessDeniedError().message);
+      else if (result.error === "encrypted") report.warnings.push("Gordian can't import encrypted bookmarks yet.");
+      else report.warnings.push("Couldn't read bookmarks. Close Chrome and try again.");
+    } catch {
+      report.warnings.push("Couldn't save bookmarks. Check the available disk space and try again.");
     }
-    report.bookmarks = { imported };
 
-    const settings = await readChromeSettings(sourceDir);
-    const applied: string[] = [];
-    if (settings.acceptLanguages) {
-      const saved = { acceptLanguages: settings.acceptLanguages };
-      await writeFile(path.join(profileDir, SETTINGS_FILE), JSON.stringify(saved, null, 2), "utf8");
-      ses.setUserAgent(ses.getUserAgent(), settings.acceptLanguages);
-      applied.push("Preferred languages");
+    try {
+      const settings = await readChromeSettings(sourceDir);
+      const applied: string[] = [];
+      if (settings.acceptLanguages) {
+        const saved = { acceptLanguages: settings.acceptLanguages };
+        await mkdir(profileDir, { recursive: true });
+        await writeFile(path.join(profileDir, SETTINGS_FILE), JSON.stringify(saved, null, 2), "utf8");
+        ses.setUserAgent(ses.getUserAgent(), settings.acceptLanguages);
+        applied.push("Preferred languages");
+      }
+      report.settings = { imported: applied, notImported: settings.notImported };
+    } catch {
+      // A malformed Preferences file must not mask the bookmark result or expose JSON fragments.
+      report.warnings.push("Couldn't import Chrome settings.");
     }
-    report.settings = { imported: applied, notImported: settings.notImported };
   }
 
   private async applySavedSettings(profileId: string, ses: Session): Promise<void> {

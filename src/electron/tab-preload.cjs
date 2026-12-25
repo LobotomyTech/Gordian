@@ -21,6 +21,7 @@ if (window.location.protocol === INTERNAL_PROTOCOL) {
     switchProfile: (profileId) => call("profile-switch", profileId),
     deleteProfile: (profileId) => call("profile-delete", profileId),
 
+    chromeBookmarks: (query, offset) => call("chrome-bookmarks", query, offset),
     chromeHistory: (query, offset) => call("chrome-history", query, offset),
     listImportSources: () => call("import-sources"),
     openAccessGuide: () => call("access-guide-open"),
